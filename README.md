@@ -2,6 +2,8 @@
 
 A defensive SOC prototype that ingests SSH authentication and Apache access logs, detects suspicious behavior, correlates findings into incidents, and supports analyst investigation. Parsed events retain their original log lines. The platform is designed for local/demo use; it is not a replacement for a production SIEM.
 
+![SecVanta Login](docs/login.png)
+
 ## Architecture and implemented features
 
 - **API:** FastAPI with Pydantic request validation, protected API documentation, and HTTP Basic authentication.
@@ -11,6 +13,10 @@ A defensive SOC prototype that ingests SSH authentication and Apache access logs
 - **Incidents:** Entity/time correlation across IP, account, host, path, and alert time; incident states New, Open, Investigating, Resolved, and False Positive; persisted notes, history, severity updates, and deterministic explainable risk scores.
 - **Analysis and enrichment:** Optional Gemini incident analysis with validated structured output and deterministic fallback; the legacy per-alert endpoint retains optional Groq compatibility. Confirmed rule-based MITRE ATT&CK mappings remain distinct from AI suggestions. VirusTotal and AbuseIPDB are optional, cached, provenance-bearing lookups; without provider results the app reports unavailable rather than fabricating a verdict.
 - **Reports:** Authenticated incident/all-incident JSON, CSV, and PDF exports.
+
+![SecVanta Overview](docs/overview.png)
+
+![SecVanta Incidents](docs/incidents.png)
 
 ## Setup and run locally
 
@@ -105,7 +111,8 @@ No screenshots are currently checked into the repository. Capture the dashboard 
 
 ## Roadmap
 
-- Add role-based access, MFA, audit administration, and stronger deployment/TLS automation.
+- I'm Soon adding role-based access, MFA, audit administration, and stronger deployment/TLS automation.
 - Expand collectors beyond uploaded SSH/Apache files and add richer baseline-based correlation and risk calibration.
 - Improve provider retry/backoff controls, intelligence refresh workflows, and analyst-configurable MITRE rules.
 - Add workflow assignment, bulk case operations, retention policies, and production-scale storage/observability.
+- Any Inputs 
