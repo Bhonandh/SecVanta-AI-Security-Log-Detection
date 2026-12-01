@@ -115,4 +115,3 @@ No screenshots are currently checked into the repository. Capture the dashboard 
 - Expand collectors beyond uploaded SSH/Apache files and add richer baseline-based correlation and risk calibration.
 - Improve provider retry/backoff controls, intelligence refresh workflows, and analyst-configurable MITRE rules.
 - Add workflow assignment, bulk case operations, retention policies, and production-scale storage/observability.
-- Any Inputs 
