@@ -1,13 +1,14 @@
 """Gemini provider with strict output validation and deterministic fallback."""
 import json
+import logging
 import os
 import re
-import urllib.error
 import urllib.request
 
 MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
 API_KEY = os.getenv("GEMINI_API_KEY", "")
 _REQUIRED_TEXT = ("summary", "attack_interpretation", "impact")
+logger = logging.getLogger(__name__)
 
 
 def _fallback(incident):
@@ -126,8 +127,6 @@ def analyze_incident(incident, provider=None):
     if selected.api_key:
         try:
             return selected.analyze(incident)
-        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError, urllib.error.URLError):
-            pass
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Gemini analysis failed (%s); using fallback", type(exc).__name__)
     return _fallback(incident)

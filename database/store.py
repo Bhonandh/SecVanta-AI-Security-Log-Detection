@@ -1,4 +1,4 @@
-"""SQLite persistence and compatibility data-access functions for SentinelAI."""
+"""SQLite persistence and compatibility data-access functions for SecVanta."""
 import calendar
 import json
 import os
@@ -6,6 +6,7 @@ import sqlite3
 import time
 import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from threading import RLock
 
@@ -15,6 +16,8 @@ DB_PATH = settings.sqlite_file
 JSON_PATH = settings.data_file
 _init_lock = RLock()
 _initialized_paths = set()
+_transaction = ContextVar('store_transaction', default=None)
+_analysis_window = ContextVar('analysis_window', default=None)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -36,6 +39,7 @@ CREATE TABLE IF NOT EXISTS alerts (
     tactic TEXT NOT NULL DEFAULT '', resolved INTEGER NOT NULL DEFAULT 0,
     evidence_json TEXT NOT NULL DEFAULT '[]', affected_ips_json TEXT NOT NULL DEFAULT '[]',
     affected_users_json TEXT NOT NULL DEFAULT '[]', affected_paths_json TEXT NOT NULL DEFAULT '[]',
+    affected_hosts_json TEXT NOT NULL DEFAULT '[]', affected_domains_json TEXT NOT NULL DEFAULT '[]',
     confidence TEXT NOT NULL DEFAULT 'MEDIUM', remediation_json TEXT NOT NULL DEFAULT '[]',
     fingerprint TEXT NOT NULL DEFAULT ''
 );
@@ -55,6 +59,30 @@ CREATE TABLE IF NOT EXISTS incident_alerts (
     incident_id TEXT NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
     alert_id INTEGER NOT NULL UNIQUE REFERENCES alerts(id) ON DELETE CASCADE,
     PRIMARY KEY (incident_id, alert_id)
+);
+CREATE TABLE IF NOT EXISTS analysis_batches (
+    id TEXT PRIMARY KEY, source TEXT NOT NULL, name TEXT NOT NULL,
+    created_at TEXT NOT NULL, status TEXT NOT NULL, lines_read INTEGER NOT NULL,
+    ingested INTEGER NOT NULL, duplicates INTEGER NOT NULL, ignored INTEGER NOT NULL,
+    errors_json TEXT NOT NULL DEFAULT '[]', input_text TEXT NOT NULL DEFAULT '',
+    source_counts_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS analysis_events (
+    batch_id TEXT NOT NULL REFERENCES analysis_batches(id) ON DELETE CASCADE,
+    log_id INTEGER NOT NULL REFERENCES logs(id), inserted INTEGER NOT NULL,
+    line_number INTEGER, source TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (batch_id, log_id)
+);
+CREATE TABLE IF NOT EXISTS analysis_lines (
+    batch_id TEXT NOT NULL REFERENCES analysis_batches(id) ON DELETE CASCADE,
+    line_number INTEGER NOT NULL, source TEXT, status TEXT NOT NULL,
+    raw_line TEXT NOT NULL, log_id INTEGER REFERENCES logs(id),
+    error TEXT, PRIMARY KEY (batch_id, line_number)
+);
+CREATE TABLE IF NOT EXISTS analysis_alerts (
+    batch_id TEXT NOT NULL REFERENCES analysis_batches(id) ON DELETE CASCADE,
+    alert_id INTEGER NOT NULL REFERENCES alerts(id),
+    PRIMARY KEY (batch_id, alert_id)
 );
 CREATE TABLE IF NOT EXISTS incident_notes (
     id INTEGER PRIMARY KEY, incident_id TEXT NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
@@ -106,6 +134,39 @@ def _initialize(conn, db_path):
         incident_columns = {row['name'] for row in conn.execute('PRAGMA table_info(incidents)')}
         if 'severity_override' not in incident_columns:
             conn.execute('ALTER TABLE incidents ADD COLUMN severity_override INTEGER NOT NULL DEFAULT 0')
+        alert_columns = {row['name'] for row in conn.execute('PRAGMA table_info(alerts)')}
+        if 'affected_hosts_json' not in alert_columns:
+            conn.execute("ALTER TABLE alerts ADD COLUMN affected_hosts_json TEXT NOT NULL DEFAULT '[]'")
+        if 'affected_domains_json' not in alert_columns:
+            conn.execute("ALTER TABLE alerts ADD COLUMN affected_domains_json TEXT NOT NULL DEFAULT '[]'")
+        if 'event_timestamp' not in alert_columns:
+            conn.execute('ALTER TABLE alerts ADD COLUMN event_timestamp TEXT')
+        log_columns = {row['name'] for row in conn.execute('PRAGMA table_info(logs)')}
+        if 'structured_data_json' not in log_columns:
+            conn.execute("ALTER TABLE logs ADD COLUMN structured_data_json TEXT NOT NULL DEFAULT ''")
+        if 'origin_batch_id' not in log_columns:
+            conn.execute('ALTER TABLE logs ADD COLUMN origin_batch_id TEXT')
+            conn.execute("""UPDATE logs SET origin_batch_id=(
+                SELECT batch_id FROM analysis_events
+                WHERE log_id=logs.id AND inserted=1 LIMIT 1)""")
+        batch_alert_columns = {row['name'] for row in conn.execute('PRAGMA table_info(analysis_alerts)')}
+        batch_columns = {row['name'] for row in conn.execute('PRAGMA table_info(analysis_batches)')}
+        if 'input_text' not in batch_columns:
+            conn.execute("ALTER TABLE analysis_batches ADD COLUMN input_text TEXT NOT NULL DEFAULT ''")
+        if 'source_counts_json' not in batch_columns:
+            conn.execute("ALTER TABLE analysis_batches ADD COLUMN source_counts_json TEXT NOT NULL DEFAULT '{}'")
+        analysis_event_columns = {row['name'] for row in conn.execute('PRAGMA table_info(analysis_events)')}
+        if 'line_number' not in analysis_event_columns:
+            conn.execute('ALTER TABLE analysis_events ADD COLUMN line_number INTEGER')
+        if 'source' not in analysis_event_columns:
+            conn.execute("ALTER TABLE analysis_events ADD COLUMN source TEXT NOT NULL DEFAULT ''")
+        analysis_line_columns = {row['name'] for row in conn.execute('PRAGMA table_info(analysis_lines)')}
+        if 'format' not in analysis_line_columns:
+            conn.execute("ALTER TABLE analysis_lines ADD COLUMN format TEXT NOT NULL DEFAULT ''")
+        if 'incident_relation' not in batch_alert_columns:
+            conn.execute("ALTER TABLE analysis_alerts ADD COLUMN incident_relation TEXT NOT NULL DEFAULT ''")
+        if 'incident_snapshot_json' not in batch_alert_columns:
+            conn.execute('ALTER TABLE analysis_alerts ADD COLUMN incident_snapshot_json TEXT')
         marker = conn.execute("SELECT value FROM meta WHERE key='legacy_json_import'").fetchone()
         if not marker:
             legacy_path = JSON_PATH
@@ -164,6 +225,10 @@ def _import_legacy(conn, data):
 
 @contextmanager
 def _db():
+    existing = _transaction.get()
+    if existing is not None:
+        yield existing
+        return
     path = os.path.abspath(DB_PATH)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     conn = sqlite3.connect(path, timeout=15)
@@ -182,6 +247,50 @@ def _db():
         conn.close()
 
 
+@contextmanager
+def atomic():
+    """Run nested store operations in one SQLite write transaction."""
+    with _db() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        token = _transaction.set(conn)
+        try:
+            yield
+        finally:
+            _transaction.reset(token)
+
+
+@contextmanager
+def analysis_window(batch_id, timestamp):
+    token = _analysis_window.set((batch_id, timestamp))
+    try:
+        yield
+    finally:
+        _analysis_window.reset(token)
+
+
+def current_analysis_window():
+    return _analysis_window.get()
+
+
+def is_new_batch_evidence(evidence):
+    window = current_analysis_window()
+    if not window:
+        return True
+    ids = [item['event_id'] for item in evidence if item.get('event_id') is not None]
+    if not ids:
+        return False
+    with _db() as conn:
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            placeholders = ','.join('?' for _ in chunk)
+            if conn.execute(
+                f'SELECT 1 FROM analysis_events WHERE batch_id=? AND inserted=1 AND log_id IN ({placeholders}) LIMIT 1',
+                [window[0], *chunk],
+            ).fetchone():
+                return True
+        return False
+
+
 def _log_dict(row):
     return dict(row)
 
@@ -189,27 +298,30 @@ def _log_dict(row):
 def _alert_dict(row):
     item = dict(row)
     item['resolved'] = bool(item['resolved'])
-    for key in ('evidence', 'affected_ips', 'affected_users', 'affected_paths', 'remediation'):
+    for key in ('evidence', 'affected_ips', 'affected_users', 'affected_paths',
+                'affected_hosts', 'affected_domains', 'remediation'):
         item[key] = _json(item.pop(f'{key}_json'), [])
     return item
 
 
 def add_log(source_ip, event_type, username, status, raw_log='', timestamp=None,
             hostname='', auth_method='', event_action='', method='', path='',
-            status_code=None, user_agent='', deduplicate=False):
+            status_code=None, user_agent='', deduplicate=False, structured_data_json=''):
     timestamp = timestamp or now_ts()
     with _db() as conn:
         if deduplicate:
             row = conn.execute("""SELECT * FROM logs WHERE timestamp=? AND source_ip=? AND event_type=?
-                AND username=? AND status=? AND raw_log=? AND method=? AND path=? AND status_code IS ? LIMIT 1""",
-                (timestamp, source_ip, event_type, username, status, raw_log, method, path, status_code)).fetchone()
+                AND username=? AND status=? AND raw_log=? AND method=? AND path=? AND status_code IS ?
+                AND structured_data_json=? LIMIT 1""",
+                (timestamp, source_ip, event_type, username, status, raw_log, method, path, status_code,
+                 structured_data_json)).fetchone()
             if row:
                 return _log_dict(row), False
         cursor = conn.execute("""INSERT INTO logs
-            (timestamp,source_ip,event_type,username,status,raw_log,hostname,auth_method,event_action,method,path,status_code,user_agent)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+            (timestamp,source_ip,event_type,username,status,raw_log,hostname,auth_method,event_action,method,path,status_code,user_agent,structured_data_json)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
             timestamp, source_ip, event_type, username, status, raw_log, hostname,
-            auth_method, event_action, method, path, status_code, user_agent,
+            auth_method, event_action, method, path, status_code, user_agent, structured_data_json,
         ))
         entry = conn.execute('SELECT * FROM logs WHERE id=?', (cursor.lastrowid,)).fetchone()
         return (_log_dict(entry), True) if deduplicate else _log_dict(entry)
@@ -234,31 +346,106 @@ def get_logs(limit=100, event_type=None, search=None):
         return [_log_dict(row) for row in conn.execute(query, params).fetchall()]
 
 
-def get_logs_since(minutes, status=None, event_type=None):
-    cutoff = time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(time.time() - minutes * 60))
-    query, params = 'SELECT * FROM logs WHERE timestamp>=?', [cutoff]
-    if status:
-        query += ' AND status=?'; params.append(status)
-    if event_type:
-        query += ' AND event_type=?'; params.append(event_type)
-    query += ' ORDER BY timestamp,id'
+def get_logs_after(log_id):
     with _db() as conn:
+        return [_log_dict(row) for row in conn.execute('SELECT * FROM logs WHERE id>? ORDER BY id', (log_id,))]
+
+
+def get_event_timestamps(start, end):
+    with _db() as conn:
+        return [row[0] for row in conn.execute(
+            'SELECT DISTINCT timestamp FROM logs WHERE timestamp>=? AND timestamp<=? ORDER BY timestamp',
+            (start, end),
+        )]
+
+
+def get_event_line_metadata(log_ids):
+    log_ids = list({int(value) for value in log_ids if value is not None})
+    if not log_ids:
+        return {}
+    metadata = {}
+    with _db() as conn:
+        for start in range(0, len(log_ids), 500):
+            chunk = log_ids[start:start + 500]
+            placeholders = ','.join('?' for _ in chunk)
+            rows = conn.execute(
+                f"""SELECT l.id,ae.line_number,ae.source FROM logs l
+                    LEFT JOIN analysis_events ae
+                      ON ae.batch_id=l.origin_batch_id AND ae.log_id=l.id
+                    WHERE l.id IN ({placeholders})""", chunk,
+            )
+            metadata.update({
+                row['id']: {'line_number': row['line_number'], 'source': row['source']}
+                for row in rows
+            })
+    return metadata
+
+
+def get_logs_since(minutes, status=None, event_type=None):
+    clauses, params = [], []
+    if status:
+        clauses.append('status=?'); params.append(status)
+    if event_type:
+        clauses.append('event_type=?'); params.append(event_type)
+    window = current_analysis_window()
+    if window:
+        _, latest = window
+        cutoff = datetime.fromtimestamp(
+            _timestamp_epoch(latest) - minutes * 60, timezone.utc
+        ).strftime('%Y-%m-%d %H:%M:%S')
+        clauses.extend(['timestamp>=?', 'timestamp<=?'])
+        with _db() as conn:
+            query = 'SELECT * FROM logs WHERE ' + ' AND '.join(clauses) + ' ORDER BY timestamp,id'
+            return [_log_dict(row) for row in conn.execute(
+                query, [*params, cutoff, latest]
+            ).fetchall()]
+    filters = ' AND '.join(clauses)
+    latest_query = 'SELECT MAX(timestamp) FROM logs'
+    if filters:
+        latest_query += ' WHERE ' + filters + ' AND timestamp<=?'
+    else:
+        latest_query += ' WHERE timestamp<=?'
+    with _db() as conn:
+        latest = conn.execute(latest_query, [*params, now_ts()]).fetchone()[0]
+        if latest is None:
+            return []
+        cutoff = datetime.strptime(latest, '%Y-%m-%d %H:%M:%S').replace(
+            tzinfo=timezone.utc
+        ).timestamp() - minutes * 60
+        cutoff = datetime.fromtimestamp(cutoff, timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+        query = 'SELECT * FROM logs WHERE ' + ' AND '.join(
+            clauses + ['timestamp>=?', 'timestamp<=?']
+        )
+        params.extend([cutoff, latest])
+        query += ' ORDER BY timestamp,id'
         return [_log_dict(row) for row in conn.execute(query, params).fetchall()]
+
+
+def get_latest_log_timestamp():
+    if current_analysis_window():
+        return current_analysis_window()[1]
+    with _db() as conn:
+        return conn.execute(
+            'SELECT MAX(timestamp) FROM logs WHERE timestamp<=?', (now_ts(),)
+        ).fetchone()[0]
 
 
 def add_alert(alert_type, severity, source_ip, description, mitre_id, mitre_technique,
               tactic='', evidence=None, affected_ips=None, affected_users=None,
-              affected_paths=None, confidence='MEDIUM', remediation=None, fingerprint=''):
+              affected_paths=None, confidence='MEDIUM', remediation=None, fingerprint='', event_timestamp=None,
+              affected_hosts=None, affected_domains=None):
     values = (now_ts(), alert_type, severity, source_ip, description, mitre_id,
               mitre_technique, tactic, 0, json.dumps(evidence or []),
               json.dumps(affected_ips or []), json.dumps(affected_users or []),
-              json.dumps(affected_paths or []), confidence, json.dumps(remediation or []), fingerprint)
+              json.dumps(affected_paths or []), json.dumps(affected_hosts or []),
+              json.dumps(affected_domains or []), confidence, json.dumps(remediation or []), fingerprint, event_timestamp)
     with _db() as conn:
         try:
             cursor = conn.execute("""INSERT INTO alerts
                 (timestamp,alert_type,severity,source_ip,description,mitre_id,mitre_technique,tactic,resolved,
-                 evidence_json,affected_ips_json,affected_users_json,affected_paths_json,confidence,remediation_json,fingerprint)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", values)
+                 evidence_json,affected_ips_json,affected_users_json,affected_paths_json,affected_hosts_json,affected_domains_json,
+                 confidence,remediation_json,fingerprint,event_timestamp)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", values)
             row = conn.execute('SELECT * FROM alerts WHERE id=?', (cursor.lastrowid,)).fetchone()
         except sqlite3.IntegrityError:
             if not fingerprint:
@@ -288,6 +475,158 @@ def get_alert(alert_id):
         return _alert_dict(row) if row else None
 
 
+def create_analysis_batch(source, name, lines_read, ingested, duplicates, ignored, errors,
+                          input_text='', source_counts=None):
+    batch_id = uuid.uuid4().hex
+    with _db() as conn:
+        conn.execute(
+            """INSERT INTO analysis_batches
+               (id,source,name,created_at,status,lines_read,ingested,duplicates,ignored,errors_json,
+                input_text,source_counts_json)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (batch_id, source, name, now_ts(), 'completed', lines_read, ingested,
+             duplicates, ignored, json.dumps(errors), input_text, json.dumps(source_counts or {})),
+        )
+    return batch_id
+
+
+def link_analysis_event(batch_id, log_id, inserted, line_number=None, source=''):
+    with _db() as conn:
+        conn.execute(
+            """INSERT INTO analysis_events(batch_id,log_id,inserted,line_number,source) VALUES(?,?,?,?,?)
+               ON CONFLICT(batch_id,log_id) DO UPDATE SET
+               inserted=MAX(inserted,excluded.inserted),
+               line_number=COALESCE(analysis_events.line_number,excluded.line_number),
+               source=CASE WHEN analysis_events.source='' THEN excluded.source ELSE analysis_events.source END""",
+            (batch_id, log_id, int(inserted), line_number, source),
+        )
+        if inserted:
+            conn.execute('UPDATE logs SET origin_batch_id=? WHERE id=?', (batch_id, log_id))
+
+
+def save_analysis_lines(batch_id, line_results, source_counts):
+    with _db() as conn:
+        for item in line_results:
+            conn.execute(
+                """INSERT OR REPLACE INTO analysis_lines
+                   (batch_id,line_number,source,status,raw_line,log_id,error,format)
+                   VALUES(?,?,?,?,?,?,?,?)""",
+                (batch_id, item['line_number'], item.get('source'), item['status'],
+                 item.get('raw_line', ''), item.get('log_id'), item.get('error'), item.get('format', '')),
+            )
+        conn.execute(
+            'UPDATE analysis_batches SET source_counts_json=? WHERE id=?',
+            (json.dumps(source_counts), batch_id),
+        )
+
+
+def finish_analysis_batch(batch_id, ingested, duplicates):
+    with _db() as conn:
+        conn.execute(
+            'UPDATE analysis_batches SET ingested=?, duplicates=? WHERE id=?',
+            (ingested, duplicates, batch_id),
+        )
+
+
+def link_analysis_alert(batch_id, alert_id, incident_relation=''):
+    with _db() as conn:
+        conn.execute(
+            'INSERT OR IGNORE INTO analysis_alerts(batch_id,alert_id,incident_relation) VALUES(?,?,?)',
+            (batch_id, alert_id, incident_relation),
+        )
+
+
+def snapshot_analysis_incidents(batch_id):
+    with _db() as conn:
+        rows = conn.execute("""SELECT ba.alert_id, i.* FROM analysis_alerts ba
+            JOIN incident_alerts ia ON ia.alert_id=ba.alert_id
+            JOIN incidents i ON i.id=ia.incident_id WHERE ba.batch_id=?""", (batch_id,)).fetchall()
+        for row in rows:
+            incident = _incident_dict(row)
+            snapshot = {key: incident[key] for key in
+                        ('id', 'severity', 'status', 'risk_score', 'summary', 'entities')}
+            conn.execute('UPDATE analysis_alerts SET incident_snapshot_json=? WHERE batch_id=? AND alert_id=?',
+                         (json.dumps(snapshot), batch_id, row['alert_id']))
+
+
+def _batch_dict(row):
+    batch = dict(row)
+    batch['batch_id'] = batch['id']
+    batch['errors'] = _json(batch.pop('errors_json'), [])
+    batch['source_counts'] = _json(batch.pop('source_counts_json', '{}'), {})
+    batch.pop('input_text', None)
+    return batch
+
+
+def list_analysis_batches(limit=100, offset=0):
+    with _db() as conn:
+        rows = conn.execute(
+            """SELECT b.*, (SELECT COUNT(*) FROM analysis_alerts ba WHERE ba.batch_id=b.id)
+               AS alerts_created FROM analysis_batches b ORDER BY b.created_at DESC, b.rowid DESC
+               LIMIT ? OFFSET ?""", (limit, offset),
+        ).fetchall()
+        return [_batch_dict(row) for row in rows]
+
+
+def get_analysis_batch(batch_id):
+    with _db() as conn:
+        row = conn.execute('SELECT * FROM analysis_batches WHERE id=?', (batch_id,)).fetchone()
+        if not row:
+            return None
+        batch = _batch_dict(row)
+        batch['input_text'] = row['input_text'] if 'input_text' in row.keys() else ''
+        batch['line_results'] = [
+            dict(item) for item in conn.execute(
+                """SELECT line_number,source,status,raw_line,log_id,error,format
+                   FROM analysis_lines WHERE batch_id=? ORDER BY line_number""", (batch_id,)
+            )
+        ]
+        batch['unclassified_lines'] = [
+            item for item in batch['line_results'] if item['status'] == 'unclassified'
+        ]
+        batch['events'] = [
+            dict(event) for event in conn.execute(
+                """SELECT l.*, ae.inserted AS batch_inserted, ae.line_number, ae.source AS batch_source
+                   FROM logs l
+                   JOIN analysis_events ae ON ae.log_id=l.id
+                   WHERE ae.batch_id=? ORDER BY l.timestamp,l.id""", (batch_id,)
+            )
+        ]
+        batch['alerts'] = [
+            _alert_dict(alert) for alert in conn.execute(
+                """SELECT a.*, ba.incident_relation, ba.incident_snapshot_json,
+                   ia.incident_id, i.severity AS incident_severity,
+                   i.status AS incident_status FROM alerts a
+                   JOIN analysis_alerts ba ON ba.alert_id=a.id
+                   LEFT JOIN incident_alerts ia ON ia.alert_id=a.id
+                   LEFT JOIN incidents i ON i.id=ia.incident_id
+                   WHERE ba.batch_id=? ORDER BY a.id""", (batch_id,)
+            )
+        ]
+        for alert in batch['alerts']:
+            alert['incident_snapshot'] = _json(alert.pop('incident_snapshot_json'), None)
+        batch['alerts_created'] = len(batch['alerts'])
+        matched_ids = {
+            item['event_id'] for alert in batch['alerts'] for item in alert['evidence']
+            if item.get('event_id') is not None
+        }
+        batch['unmatched_events'] = [
+            event for event in batch['events'] if event['id'] not in matched_ids
+        ]
+        return batch
+
+
+def rename_analysis_batch(batch_id, name):
+    with _db() as conn:
+        return conn.execute(
+            'UPDATE analysis_batches SET name=? WHERE id=?', (name, batch_id)
+        ).rowcount > 0
+
+def delete_analysis_batch(batch_id):
+    with _db() as conn:
+        return conn.execute('DELETE FROM analysis_batches WHERE id=?', (batch_id,)).rowcount > 0
+
+
 def resolve_alert(alert_id):
     with _db() as conn:
         return conn.execute('UPDATE alerts SET resolved=1 WHERE id=?', (alert_id,)).rowcount > 0
@@ -302,11 +641,21 @@ def resolve_bulk(ids):
         return conn.execute(f'UPDATE alerts SET resolved=1 WHERE id IN ({placeholders})', ids).rowcount
 
 
-def alert_exists_since(alert_type, source_ip, minutes):
-    cutoff = time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(time.time() - minutes * 60))
+def alert_exists_since(alert_type, source_ip, minutes, reference_time=None, event_type=None):
+    reference = reference_time or now_ts()
+    cutoff_epoch = _timestamp_epoch(reference) - minutes * 60
+    cutoff = datetime.fromtimestamp(cutoff_epoch, timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
     with _db() as conn:
-        return conn.execute("""SELECT 1 FROM alerts WHERE alert_type=? AND source_ip=? AND resolved=0
-            AND timestamp>=? LIMIT 1""", (alert_type, source_ip, cutoff)).fetchone() is not None
+        rows = conn.execute("""SELECT evidence_json FROM alerts WHERE alert_type=? AND source_ip=? AND resolved=0
+            AND COALESCE(event_timestamp,timestamp)>=? AND COALESCE(event_timestamp,timestamp)<=?""",
+            (alert_type, source_ip, cutoff, reference))
+        for row in rows:
+            if event_type is None or any(
+                item.get('event_type') == event_type
+                for item in _json(row['evidence_json'], []) if isinstance(item, dict)
+            ):
+                return True
+        return False
 
 
 def alert_exists_fingerprint(fingerprint):
@@ -330,6 +679,67 @@ def get_stats():
             'recent_logs': conn.execute('SELECT COUNT(*) FROM logs WHERE timestamp>=?', (recent_cutoff,)).fetchone()[0],
             'resolved_today': conn.execute('SELECT COUNT(*) FROM alerts WHERE resolved=1 AND timestamp>=?', (day_cutoff,)).fetchone()[0],
         }
+
+
+def get_event_source_counts():
+    with _db() as conn:
+        return {row['event_type']: row['count'] for row in conn.execute(
+            'SELECT event_type, COUNT(*) AS count FROM logs GROUP BY event_type'
+        )}
+
+
+def get_dashboard_records(kind, limit=25, offset=0, search=None, source=None,
+                          severity=None, status=None):
+    """Return one paginated, filtered view of the records behind a dashboard KPI."""
+    params, clauses = [], []
+    if kind == 'events':
+        table, select, ordering = 'logs', '*', 'id DESC'
+        if source:
+            clauses.append('event_type=?')
+            params.append(source)
+        if status:
+            clauses.append('status=?')
+            params.append(status)
+        search_columns = ('source_ip', 'username', 'path', 'raw_log', 'event_type', 'hostname')
+        convert = _log_dict
+    elif kind in ('findings', 'critical'):
+        table = 'alerts a LEFT JOIN incident_alerts ia ON ia.alert_id=a.id'
+        select, ordering = 'a.*, ia.incident_id', 'a.id DESC'
+        clauses.append('a.resolved=0')
+        if kind == 'critical':
+            clauses.append("a.severity='CRITICAL'")
+        elif severity:
+            clauses.append('a.severity=?')
+            params.append(severity)
+        search_columns = ('a.alert_type', 'a.source_ip', 'a.description', 'a.affected_users_json',
+                          'a.affected_paths_json', 'a.affected_hosts_json', 'a.affected_domains_json',
+                          'a.evidence_json', 'ia.incident_id')
+        convert = _alert_dict
+    elif kind == 'incidents':
+        table, select, ordering = 'incidents', '*', 'updated_at DESC, id DESC'
+        clauses.append("status IN ('New','Open','Investigating')")
+        if status:
+            clauses.append('status=?')
+            params.append(status)
+        if severity:
+            clauses.append('severity=?')
+            params.append(severity)
+        search_columns = ('id', 'title', 'summary', 'entities_json')
+        convert = _incident_dict
+    else:
+        raise ValueError('Unknown dashboard record type')
+    if search:
+        clauses.append('(' + ' OR '.join(f'{column} LIKE ?' for column in search_columns) + ')')
+        params.extend([f'%{search}%'] * len(search_columns))
+    where = ' WHERE ' + ' AND '.join(clauses) if clauses else ''
+    with _db() as conn:
+        conn.execute('BEGIN')
+        total = conn.execute(f'SELECT COUNT(*) FROM {table}{where}', params).fetchone()[0]
+        rows = conn.execute(
+            f'SELECT {select} FROM {table}{where} ORDER BY {ordering} LIMIT ? OFFSET ?',
+            [*params, limit, offset],
+        ).fetchall()
+        return {'total': total, 'items': [convert(row) for row in rows], 'limit': limit, 'offset': offset}
 
 
 def save_intel(ip, is_malicious, score, country, source, provenance=None):

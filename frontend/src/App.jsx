@@ -1,5 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import './chart.css';
+import KpiDialog from './KpiDialog.jsx';
+import AnalysisWorkspace from './AnalysisWorkspace.jsx';
+import { logSources } from './logSources.js';
 
 const API = '/api';
 const statuses = ['New', 'Open', 'Investigating', 'Resolved', 'False Positive'];
@@ -21,6 +24,7 @@ function App() {
   const [login, setLogin] = useState({ username: '', password: '' });
   const [credentials, setCredentials] = useState(null);
   const [stats, setStats] = useState(null);
+  const [eventCounts, setEventCounts] = useState(null);
   const [logs, setLogs] = useState([]);
   const [alerts, setAlerts] = useState([]);
   const [incidents, setIncidents] = useState([]);
@@ -33,6 +37,8 @@ function App() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [kpiDialog, setKpiDialog] = useState(null);
+  const closeKpiDialog = useCallback(() => setKpiDialog(null), []);
 
   const apiFetch = useCallback(async (path, options = {}, auth = credentials) => {
     const headers = new Headers(options.headers || {});
@@ -59,16 +65,18 @@ function App() {
       const alertParams = new URLSearchParams({ limit: '200' });
       if (severityFilter) alertParams.set('severity', severityFilter);
       if (query.trim()) alertParams.set('search', query.trim());
-      const [statsResponse, logsResponse, alertsResponse, incidentsResponse] = await Promise.all([
+      const [statsResponse, logsResponse, alertsResponse, incidentsResponse, countsResponse] = await Promise.all([
         apiFetch('/stats', {}, auth),
         apiFetch(`/logs?${params}`, {}, auth),
         apiFetch(`/alerts?${alertParams}`, {}, auth),
         apiFetch(`/incidents?limit=200${statusFilter ? `&status=${encodeURIComponent(statusFilter)}` : ''}${query.trim() ? `&search=${encodeURIComponent(query.trim())}` : ''}`, {}, auth),
+        apiFetch('/dashboard/event-counts', {}, auth),
       ]);
       setStats(await statsResponse.json());
       setLogs(await logsResponse.json());
       setAlerts(await alertsResponse.json());
       setIncidents(await incidentsResponse.json());
+      setEventCounts(await countsResponse.json());
     } catch (e) {
       setError(e.message);
     } finally {
@@ -79,12 +87,6 @@ function App() {
   useEffect(() => {
     if (credentials) refresh(credentials);
   }, [credentials, refresh]);
-
-  const chartData = useMemo(() => {
-    const types = {};
-    logs.forEach(log => { types[log.event_type] = (types[log.event_type] || 0) + 1; });
-    return Object.entries(types).map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count).slice(0, 7);
-  }, [logs]);
 
   const submitLogin = async event => {
     event.preventDefault();
@@ -149,19 +151,7 @@ function App() {
     try {
       const response = await apiFetch(`/reports/${format}?incident_id=${encodeURIComponent(detail.id)}`);
       const blob = await response.blob();
-      saveBlob(blob, `sentinel-${detail.id}.${format}`);
-    } catch (e) { setError(e.message); }
-  };
-
-  const submitUpload = async (event, endpoint) => {
-    event.preventDefault(); setNotice(''); setError('');
-    const form = event.currentTarget;
-    try {
-      const response = await apiFetch(endpoint, { method: 'POST', body: new FormData(form) });
-      const result = await response.json();
-      setNotice(`Parsed ${result.lines_read} lines · ingested ${result.ingested} · duplicates ${result.duplicates} · ignored ${result.ignored} · errors ${result.errors.length} · alerts ${result.alerts_created}`);
-      form.reset();
-      await refresh();
+      saveBlob(blob, `secvanta-${detail.id}.${format}`);
     } catch (e) { setError(e.message); }
   };
 
@@ -179,7 +169,7 @@ function App() {
     try {
       const response = await apiFetch(`/reports/${format}`);
       const blob = await response.blob();
-      saveBlob(blob, `sentinel-incidents.${format}`);
+      saveBlob(blob, `secvanta-incidents.${format}`);
     } catch (e) { setError(e.message); }
   };
 
@@ -194,8 +184,8 @@ function App() {
   return <div className="app-shell">
     <aside className="sidebar">
       <div className="brand"><div className="brand-mark">V</div><div><b>SecVanta</b><small>DETECT. ANALYZE. RESPOND.</small></div></div>
-      <div className="nav-label">WORKSPACE</div><a className="nav-item active" href="#overview">◈ <span>Overview</span></a><a className="nav-item" href="#events">⌁ <span>Event stream</span></a><a className="nav-item" href="#findings">◇ <span>Findings</span></a><a className="nav-item" href="#incidents">▣ <span>Incidents</span></a>
-      <div className="sidebar-bottom"><span className="status-dot"/> API connected <button onClick={() => setCredentials(null)}>Sign out</button></div>
+      <div className="nav-label">WORKSPACE</div><a className="nav-item active" href="#overview">◈ <span>Overview</span></a><a className="nav-item" href="#analysis-workspace">⌕ <span>Log analysis</span></a><a className="nav-item" href="#events">⌁ <span>Event stream</span></a><a className="nav-item" href="#findings">◇ <span>Findings</span></a><a className="nav-item" href="#incidents">▣ <span>Incidents</span></a>
+      <div className="sidebar-bottom"><span className="status-dot"/> API connected <button onClick={() => { setCredentials(null); setEventCounts(null); }}>Sign out</button></div>
     </aside>
     <main className="main-content">
       <header className="topbar"><div><p className="eyebrow">DEFENSIVE MONITORING</p><h1>Security overview</h1></div><div className="top-actions"><button className="button secondary" onClick={loadDemo}>Load demo data</button><button className="button" onClick={() => refresh()}>↻ Refresh</button></div></header>
@@ -203,18 +193,20 @@ function App() {
       {notice && <div className="notice-box">{notice}<button onClick={() => setNotice('')}>×</button></div>}
 
       <section id="overview" className="metric-grid">
-        <Metric label="Total events" value={stats?.total_logs ?? '—'} icon="⌁" tone="blue" detail="Persisted log records" />
-        <Metric label="Active findings" value={stats?.total_alerts ?? '—'} icon="◇" tone="amber" detail="Unresolved detections" />
-        <Metric label="Critical findings" value={stats?.critical_alerts ?? '—'} icon="!" tone="red" detail="Immediate analyst review" />
-        <Metric label="Open incidents" value={stats?.open_incidents ?? '—'} icon="▣" tone="violet" detail="Correlated investigations" />
+        <Metric label="Total events" value={stats?.total_logs ?? '—'} icon="⌁" tone="blue" detail="Persisted log records" onClick={() => setKpiDialog('events')} />
+        <Metric label="Active findings" value={stats?.total_alerts ?? '—'} icon="◇" tone="amber" detail="Unresolved detections" onClick={() => setKpiDialog('findings')} />
+        <Metric label="Critical findings" value={stats?.critical_alerts ?? '—'} icon="!" tone="red" detail="Immediate analyst review" onClick={() => setKpiDialog('critical')} />
+        <Metric label="Open incidents" value={stats?.open_incidents ?? '—'} icon="▣" tone="violet" detail="Correlated investigations" onClick={() => setKpiDialog('incidents')} />
       </section>
 
       <section className="grid-two">
-        <div className="panel"><div className="panel-heading"><div><p className="eyebrow">TELEMETRY</p><h2>Events by source type</h2></div><span className="panel-sub">Loaded records (up to 500)</span></div>
-          {loading && !logs.length ? <Empty text="Loading event data…" /> : chartData.length ? <div className="chart-wrap"><div className="bar-chart">{chartData.map(item => <div className="bar-row" key={item.name}><span>{item.name}</span><div className="bar-track"><i style={{ width: `${Math.max(3, item.count / Math.max(...chartData.map(row => row.count)) * 100)}%` }} /></div><b>{item.count}</b></div>)}</div></div> : <Empty text="No parsed events yet. Upload a log or load the demo." />}
-        </div>
-        <div className="panel"><div className="panel-heading"><div><p className="eyebrow">INGESTION</p><h2>Import security logs</h2></div><span className="panel-sub">SSH · Apache</span></div>
-          <div className="upload-grid"><UploadForm title="SSH authentication" endpoint="/ingest/ssh" accept="Paste auth.log/secure records or choose a file" onSubmit={submitUpload} /><UploadForm title="Apache access" endpoint="/ingest/apache" accept="Paste common/combined access-log records or choose a file" onSubmit={submitUpload} /></div>
+        <AnalysisWorkspace apiFetch={apiFetch} openIncident={openIncident} refresh={refresh} />
+        <div className="panel"><div className="panel-heading"><div><p className="eyebrow">TELEMETRY</p><h2>Events by source type</h2></div><span className="panel-sub">Persisted records</span></div>
+          {eventCounts ? <div className="chart-wrap"><div className="bar-chart">{logSources.map(item => {
+            const count = eventCounts[item.eventType] ?? 0;
+            const max = Math.max(1, ...logSources.map(source => eventCounts[source.eventType] ?? 0));
+            return <button type="button" className="bar-row" key={item.id} onClick={() => setKpiDialog(item)} aria-label={`${item.label}: ${count} events`}><span>{item.label}</span><span className="bar-track"><i style={{ width: `${count ? Math.max(3, count / max * 100) : 0}%` }} /></span><b>{count}</b></button>;
+          })}</div></div> : <Empty text={loading ? "Loading event data…" : "Event counts unavailable."} />}
         </div>
       </section>
 
@@ -230,18 +222,16 @@ function App() {
         {incidents.length ? <div className="incident-grid">{incidents.map(incident => <button className="incident-card" key={incident.id} onClick={() => openIncident(incident.id)}><div className="incident-card-top"><span className={`severity-text ${incident.severity.toLowerCase()}`}>{incident.severity}</span><span className="risk-score">RISK {incident.risk_score}</span></div><b>{incident.title}</b><span>{incident.id} · {incident.status}</span><small>{incident.entities?.ips?.join(', ') || 'No IP entity'} · Updated {incident.updated_at}</small><div className="risk-track"><i style={{ width: `${incident.risk_score}%` }}/></div></button>)}</div> : <Empty text="No correlated incidents yet. Detections will create incidents automatically." />}
       </section>
       {detail && <IncidentDrawer incident={detail} analysis={analysis} onClose={() => { setDetail(null); setAnalysis(null); }} onStatus={changeIncidentStatus} onSeverity={severity => updateIncident({ severity })} onNote={submitNote} onAnalyze={runAnalysis} onReport={downloadReport} />}
+      {kpiDialog && <KpiDialog key={typeof kpiDialog === 'string' ? kpiDialog : kpiDialog.id} kind={typeof kpiDialog === 'string' ? kpiDialog : 'events'} source={typeof kpiDialog === 'string' ? undefined : kpiDialog} apiFetch={apiFetch} onClose={closeKpiDialog} />}
       <footer>SecVanta · local defensive analysis · risk scores are deterministic and separate from AI output</footer>
     </main>
   </div>;
 }
 
-function Metric({ label, value, icon, tone, detail }) {
-  return <article className="metric-card"><div className={`metric-icon ${tone}`}>{icon}</div><div><span>{label}</span><strong>{value}</strong><small>{detail}</small></div></article>;
+function Metric({ label, value, icon, tone, detail, onClick }) {
+  return <button type="button" className="metric-card" onClick={onClick} aria-label={`${label}: ${value}. View records`}><div className={`metric-icon ${tone}`}>{icon}</div><div><span>{label}</span><strong>{value}</strong><small>{detail}</small></div></button>;
 }
 function Empty({ text }) { return <div className="empty-state"><span>◇</span><p>{text}</p></div>; }
-function UploadForm({ title, endpoint, accept, onSubmit }) {
-  return <form className="upload-card" onSubmit={event => onSubmit(event, endpoint)}><h3>{title}</h3><small>{accept}</small><input type="file" name="file" aria-label={`${title} file`} /><textarea name="text" rows="3" placeholder="Paste log lines…" /><button className="button primary">Parse and detect</button></form>;
-}
 function IncidentDrawer({ incident, analysis, onClose, onStatus, onSeverity, onNote, onAnalyze, onReport }) {
   return <div className="drawer-backdrop" onClick={onClose}><aside className="drawer" onClick={event => event.stopPropagation()}><header className="drawer-header"><div><p className="eyebrow">INCIDENT DETAILS</p><h2>{incident.title}</h2><small>{incident.id}</small></div><button className="icon-button" onClick={onClose} aria-label="Close incident">×</button></header>
     <div className="drawer-scroll"><div className="risk-banner"><span>DETERMINISTIC RISK</span><b>{incident.risk_score}<small>/100</small></b><div>{Object.entries(incident.risk_factors || {}).filter(([key]) => key !== 'formula').map(([key, value]) => `${key.replaceAll('_', ' ')}: ${value}`).join(' · ')}</div></div>

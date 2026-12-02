@@ -32,6 +32,14 @@ class Settings:
     apache_request_threshold: int
     apache_error_threshold: int
     apache_activity_window: int
+    structured_detection_window: int
+    dns_query_threshold: int
+    dns_txt_query_threshold: int
+    dns_nxdomain_threshold: int
+    database_failed_login_threshold: int
+    database_bulk_rows_threshold: int
+    dhcp_lease_min_seconds: int
+    dhcp_lease_max_seconds: int
     incident_correlation_window: int
     auth_username: str
     auth_password: str
@@ -70,6 +78,14 @@ def load_settings() -> Settings:
         apache_request_threshold=int(os.getenv("SENTINEL_APACHE_REQUEST_THRESHOLD", "60")),
         apache_error_threshold=int(os.getenv("SENTINEL_APACHE_ERROR_THRESHOLD", "20")),
         apache_activity_window=int(os.getenv("SENTINEL_APACHE_ACTIVITY_WINDOW", "1")),
+        structured_detection_window=int(os.getenv("SENTINEL_STRUCTURED_DETECTION_WINDOW", "5")),
+        dns_query_threshold=int(os.getenv("SENTINEL_DNS_QUERY_THRESHOLD", "25")),
+        dns_txt_query_threshold=int(os.getenv("SENTINEL_DNS_TXT_QUERY_THRESHOLD", "10")),
+        dns_nxdomain_threshold=int(os.getenv("SENTINEL_DNS_NXDOMAIN_THRESHOLD", "10")),
+        database_failed_login_threshold=int(os.getenv("SENTINEL_DATABASE_FAILED_LOGIN_THRESHOLD", "5")),
+        database_bulk_rows_threshold=int(os.getenv("SENTINEL_DATABASE_BULK_ROWS_THRESHOLD", "10000")),
+        dhcp_lease_min_seconds=int(os.getenv("SENTINEL_DHCP_LEASE_MIN_SECONDS", "60")),
+        dhcp_lease_max_seconds=int(os.getenv("SENTINEL_DHCP_LEASE_MAX_SECONDS", "2592000")),
         incident_correlation_window=int(os.getenv("SENTINEL_INCIDENT_CORRELATION_WINDOW", "60")),
         auth_username=os.getenv("SENTINEL_USERNAME", "admin"),
         auth_password=os.getenv("SENTINEL_PASSWORD", ""),

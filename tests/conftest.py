@@ -9,6 +9,7 @@ from app import app, require_auth
 def isolated_store(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "DB_PATH", str(tmp_path / "sentinel.sqlite3"))
     monkeypatch.setattr(store, "JSON_PATH", str(tmp_path / "legacy.json"))
+    monkeypatch.setattr("app._rate_hits", {})
     return tmp_path
 
 

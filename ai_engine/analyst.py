@@ -5,12 +5,14 @@ Configure: set GROQ_API_KEY in .env or environment.
 """
 import os
 import json
+import logging
 import urllib.request
 import urllib.error
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GROQ_URL     = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_MODEL   = "llama-3.3-70b-versatile"
+logger = logging.getLogger(__name__)
 
 # ── MITRE full mapping ────────────────────────────────────────────────────────
 MITRE_MAP = {
@@ -47,8 +49,8 @@ def analyze_alert(alert: dict) -> dict:
                 "mitre_url": mitre.get("url", ""),
             })
             return result
-        except Exception as e:
-            print(f"[analyst] Groq error: {e} — using rule-based fallback")
+        except Exception as exc:
+            logger.warning("Groq analysis failed (%s); using rule-based fallback", type(exc).__name__)
     result = _rule_based(alert)
     result.update({
         "mitre_id":  mitre.get("id", ""),
@@ -91,7 +93,7 @@ Return exactly this JSON structure:
         headers={
             "Content-Type":  "application/json",
             "Authorization": f"Bearer {GROQ_API_KEY}",
-            "User-Agent":    "SentinelAI/2.0",
+            "User-Agent":    "SecVanta/2.0",
         },
     )
     with urllib.request.urlopen(req, timeout=20) as resp:

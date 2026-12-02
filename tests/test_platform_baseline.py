@@ -72,6 +72,10 @@ def test_each_detection_engine_creates_expected_alert(isolated_store, detector, 
     assert [alert["alert_type"] for alert in alerts] == [expected_type]
     assert alerts[0]["source_ip"] == source_ip
     assert alerts[0]["mitre_id"]
+    assert alerts[0]["evidence"]
+    assert alerts[0]["severity"]
+    assert alerts[0]["confidence"]
+    assert alerts[0]["remediation"]
 
 
 def test_api_health_stats_logs_and_alert_filter_shapes(client):
@@ -102,7 +106,7 @@ def test_api_ingest_resolve_bulk_resolve_and_analyze(client, monkeypatch):
         "status": "success", "raw_log": "accepted",
     })
     assert ingested.status_code == 200
-    assert set(ingested.json()) == {"id", "alerts_created"}
+    assert set(ingested.json()) == {"id", "alerts_created", "batch_id"}
     assert ingested.json()["id"] == 1
 
     alert = store.add_alert("brute_force", "HIGH", "192.0.2.20", "test", "T1110", "Brute Force")
@@ -133,9 +137,17 @@ def test_simulation_api_flow(client, attack_type, expected_alerts):
     response = client.post("/api/simulate", json={"type": attack_type})
 
     assert response.status_code == 200
-    assert response.json() == {"type": attack_type, "alerts_created": expected_alerts}
+    result = response.json()
+    assert result == {"type": attack_type, "alerts_created": expected_alerts, "batch_id": result["batch_id"]}
+    assert client.get(f"/api/analysis/{result['batch_id']}").json()["events"]
     assert len(store.get_alerts()) == expected_alerts
     assert store.get_logs()
+    assert all(alert["evidence"] for alert in store.get_alerts())
+
+    repeated = client.post("/api/simulate", json={"type": attack_type})
+    assert repeated.status_code == 200
+    assert repeated.json()["alerts_created"] == expected_alerts
+    assert len(store.get_alerts()) == expected_alerts * 2
 
 
 def test_simulation_rejects_unknown_attack(client):

@@ -17,12 +17,15 @@ def _timestamp(value):
 
 
 def _entities(alerts):
-    entities = {"ips": set(), "users": set(), "hosts": set(), "paths": set(), "alert_types": set()}
+    entities = {"ips": set(), "users": set(), "hosts": set(), "paths": set(),
+                "domains": set(), "alert_types": set()}
     for alert in alerts:
         entities["alert_types"].add(alert.get("alert_type", "unknown"))
         entities["ips"].update(alert.get("affected_ips") or [ip for ip in alert.get("source_ip", "").split(",") if ip])
         entities["users"].update(user for user in alert.get("affected_users", []) if user and user != "-")
         entities["paths"].update(path for path in alert.get("affected_paths", []) if path)
+        entities["hosts"].update(host for host in alert.get("affected_hosts", []) if host)
+        entities["domains"].update(domain for domain in alert.get("affected_domains", []) if domain)
         for evidence in alert.get("evidence", []):
             if evidence.get("source_ip"):
                 entities["ips"].add(evidence["source_ip"])
@@ -36,7 +39,8 @@ def _entities(alerts):
 
 
 def _tokens(entities):
-    return {f"{kind}:{value}" for kind, values in entities.items() for value in values}
+    return {f"{kind}:{value}" for kind, values in entities.items()
+            if kind != "alert_types" for value in values}
 
 
 def _risk(alerts, entities):
@@ -66,7 +70,7 @@ def correlate_alerts(alerts, window_minutes=CORRELATION_MINUTES):
     for alert in alerts:
         entities = _entities([alert])
         tokens = _tokens(entities)
-        timestamp = alert.get("timestamp") or store.now_ts()
+        timestamp = alert.get("event_timestamp") or alert.get("timestamp") or store.now_ts()
         epoch = _timestamp(timestamp)
         candidates = []
         for candidate in store.get_incidents(limit=1000):
@@ -83,7 +87,7 @@ def correlate_alerts(alerts, window_minutes=CORRELATION_MINUTES):
         else:
             incident = {
                 "id": _incident_id(alert), "title": f"{alert.get('alert_type', 'Security').replace('_', ' ').title()} activity",
-                "status": "New", "created_at": timestamp, "first_seen": timestamp,
+                "status": "New", "created_at": store.now_ts(), "first_seen": timestamp,
                 "last_seen": timestamp, "risk_score": 0,
             }
         linked_ids = {item["id"] for item in incident.get("alerts", [])}
@@ -94,8 +98,8 @@ def correlate_alerts(alerts, window_minutes=CORRELATION_MINUTES):
         score, factors = _risk(all_alerts, merged_entities)
         severities = [item.get("severity", "LOW") for item in all_alerts]
         severity = max(severities, key=lambda value: SEVERITY_BASE.get(value, 20))
-        first_seen = min((item.get("timestamp", timestamp) for item in all_alerts), default=timestamp)
-        last_seen = max((item.get("timestamp", timestamp) for item in all_alerts), default=timestamp)
+        first_seen = min((item.get("event_timestamp") or item.get("timestamp", timestamp) for item in all_alerts), default=timestamp)
+        last_seen = max((item.get("event_timestamp") or item.get("timestamp", timestamp) for item in all_alerts), default=timestamp)
         tactics = sorted({item.get("tactic") for item in all_alerts if item.get("tactic")})
         mitre = sorted({(item.get("mitre_id"), item.get("mitre_technique"), item.get("tactic")) for item in all_alerts if item.get("mitre_id")})
         incident.update({

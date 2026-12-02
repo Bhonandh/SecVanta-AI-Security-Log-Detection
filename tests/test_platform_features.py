@@ -79,7 +79,7 @@ def test_correlation_risk_and_incident_workflow_persist(isolated_store):
     assert len(store.get_incidents()) == 1
 
 
-def test_gemini_provider_fallback_validation_and_prompt_isolation(monkeypatch):
+def test_gemini_provider_fallback_validation_and_prompt_isolation(monkeypatch, caplog):
     incident = {"id": "INC-1", "status": "New", "severity": "HIGH", "risk_score": 80,
                 "entities": {"ips": ["192.0.2.1"]}, "mitre": [["T1190", "Exploit", "Initial Access"]],
                 "alerts": [{"alert_type": "apache_sql_injection", "severity": "HIGH", "source_ip": "192.0.2.1",
@@ -118,6 +118,8 @@ def test_gemini_provider_fallback_validation_and_prompt_isolation(monkeypatch):
 
     monkeypatch.setattr("ai_engine.providers.urllib.request.urlopen", lambda *_args, **_kwargs: InvalidResponse())
     assert analyze_incident(incident, GeminiProvider(api_key="test-key"))["provider"] == "fallback"
+    assert "Gemini analysis failed" in caplog.text
+    assert "test-key" not in caplog.text
 
 
 def test_intelligence_provider_cache_and_provenance(isolated_store, monkeypatch):
@@ -153,7 +155,8 @@ def test_incident_reports_and_authenticated_api(client, isolated_store):
     assert json_report.json()["incidents"][0]["risk_score"] == incident["risk_score"]
     assert "risk_score" in csv_report.text
     assert pdf_report.content.startswith(b"%PDF")
-    assert "sentinel-" in pdf_report.headers["content-disposition"]
+    assert "secvanta-" in pdf_report.headers["content-disposition"]
+    assert app.title == "SecVanta"
 
 
 def test_incident_status_note_api_and_invalid_ip_validation(client, isolated_store):
@@ -198,6 +201,7 @@ def test_basic_auth_and_origin_protection(isolated_store, monkeypatch):
     with TestClient(app) as short_password_client:
         assert short_password_client.get("/api/stats", auth=("analyst", "short")).status_code == 503
     monkeypatch.setattr("app.settings", replace(settings, auth_username="analyst", auth_password="long-test-password"))
+    monkeypatch.setenv("SENTINEL_ALLOWED_ORIGINS", "https://codespaces.app")
     app.dependency_overrides.clear()
     with TestClient(app) as protected_client:
         assert protected_client.get("/api/stats").status_code == 401
@@ -209,4 +213,30 @@ def test_basic_auth_and_origin_protection(isolated_store, monkeypatch):
         rejected = protected_client.post("/api/simulate", json={"type": "brute_force"},
                                          auth=("analyst", "long-test-password"), headers={"Origin": "https://attacker.invalid"})
         assert rejected.status_code == 403
+        allowed = protected_client.post(
+            "/api/simulate", json={"type": "sql_injection"},
+            auth=("analyst", "long-test-password"), headers={"Origin": "https://codespaces.app"},
+        )
+        assert allowed.status_code == 200
+    app.dependency_overrides.clear()
+
+
+def test_auth_lockout_blocks_correct_password_for_sixty_seconds(isolated_store, monkeypatch):
+    now = [1_000]
+    monkeypatch.setattr("app.settings", replace(settings, auth_username="analyst", auth_password="long-test-password"))
+    monkeypatch.setattr("app._auth_failures", {})
+    monkeypatch.setattr("app.time.time", lambda: now[0])
+    app.dependency_overrides.clear()
+
+    with TestClient(app) as protected_client:
+        for attempt in range(10):
+            response = protected_client.get("/api/stats", auth=("analyst", "wrong-password"))
+            assert response.status_code == (429 if attempt == 9 else 401)
+        assert protected_client.get(
+            "/api/stats", auth=("analyst", "long-test-password")
+        ).status_code == 429
+        now[0] += 60
+        assert protected_client.get(
+            "/api/stats", auth=("analyst", "long-test-password")
+        ).status_code == 200
     app.dependency_overrides.clear()

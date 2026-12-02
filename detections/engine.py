@@ -4,22 +4,33 @@ All pure Python, no external dependencies.
 """
 import hashlib
 import json
+import logging
 import re
 from urllib.parse import unquote_plus
 
 from config import settings
+from detections.structured import structured_matches, structured_event_data
 from database.store import (
     add_log, get_logs_since, add_alert, alert_exists_since,
-    alert_exists_fingerprint, _timestamp_epoch,
+    alert_exists_fingerprint, get_latest_log_timestamp, _timestamp_epoch,
+    current_analysis_window, is_new_batch_evidence, get_event_line_metadata,
 )
+
+logger = logging.getLogger(__name__)
 
 # ── Thresholds ────────────────────────────────────────────────────────────────
 BF_THRESHOLD   = 5   # failed logins in window
 BF_WINDOW      = 2   # minutes
 PS_THRESHOLD   = 10  # port scan events in window
 PS_WINDOW      = 1
-SQLI_PATTERNS  = ["'", "OR 1=1", "--", "UNION SELECT", "DROP TABLE", "xp_cmdshell", "EXEC(", "CAST("]
-XSS_PATTERNS   = ["<script", "javascript:", "onerror=", "onload=", "alert(", "document.cookie"]
+SQLI_PATTERNS = [
+    r'union\s+select', r"(?:'|%27)\s*(?:or|and)\b", r'\bselect\b.{0,50}\bfrom\b',
+    r'\b(?:drop|insert|update|delete)\s+(?:table|into)\b', r'(?:sleep|benchmark)\s*\(',
+]
+XSS_PATTERNS = [
+    r'<\s*script', r'javascript\s*:', r'on(?:error|load)\s*=', r'alert\s*\(',
+    r'<\s*(?:svg|img)',
+]
 EXFIL_BYTES    = 5_000_000  # 5MB in single session = suspicious
 PRIV_ESC_CMDS  = ["sudo su", "chmod +s", "chown root", "/etc/sudoers", "passwd root", "visudo"]
 
@@ -34,6 +45,7 @@ KNOWN_BAD_IPS = {
 def _unique_event_records(logs):
     """Return stable event records without duplicate ingested lines."""
     unique = {}
+    line_metadata = get_event_line_metadata([log.get('id') for log in logs])
     for log in logs:
         evidence = {
             "timestamp": log.get("timestamp", ""),
@@ -47,33 +59,60 @@ def _unique_event_records(logs):
             "raw_log": log.get("raw_log", ""),
         }
         key = json.dumps(evidence, sort_keys=True)
+        if current_analysis_window():
+            if log.get('id') is not None:
+                evidence['event_id'] = log['id']
+            evidence['source_batch_id'] = log.get('origin_batch_id')
+            provenance = line_metadata.get(log.get('id'), {})
+            if provenance.get('line_number') is not None:
+                evidence['line_number'] = provenance['line_number']
+            if provenance.get('source'):
+                evidence['source'] = provenance['source']
+            key = (key, log.get('id') or 0)
         unique[key] = evidence
     return [unique[key] for key in sorted(unique)]
 
 
 def _event_evidence(logs, limit=10):
     """Return a bounded evidence sample without duplicate ingested lines."""
-    return _unique_event_records(logs)[:limit]
+    evidence = _unique_event_records(logs)
+    return evidence if current_analysis_window() else evidence[:limit]
 
 
 def _alert(alert_type, severity, ip, description, mitre_id, mitre_technique,
            tactic='', evidence=None, affected_ips=None, affected_users=None,
-           affected_paths=None, confidence='MEDIUM', remediation=None, window=None):
+           affected_paths=None, confidence='MEDIUM', remediation=None, window=None,
+           affected_hosts=None, affected_domains=None, cooldown_event_type=None):
     """Create an enriched alert once per evidence set and time window."""
     evidence = evidence or []
+    if not is_new_batch_evidence(evidence):
+        return None
     window = window if window is not None else (BF_WINDOW if alert_type == 'brute_force' else 5)
+    fingerprint_evidence = [
+        {key: value for key, value in item.items()
+         if key not in ('event_id', 'source_batch_id', 'line_number', 'source')}
+        for item in evidence[:10]
+    ]
     fingerprint_data = json.dumps(
-        [alert_type, ip, evidence or description], sort_keys=True, separators=(',', ':')
+        [alert_type, ip, fingerprint_evidence or description], sort_keys=True, separators=(',', ':')
     )
     fingerprint = hashlib.sha256(fingerprint_data.encode()).hexdigest()
+    event_timestamps = [
+        item.get('timestamp') for item in evidence
+        if isinstance(item, dict) and item.get('timestamp')
+    ]
+    reference_time = max(event_timestamps) if event_timestamps else get_latest_log_timestamp()
     if (alert_exists_fingerprint(fingerprint)
-            or alert_exists_since(alert_type, ip, window)):
+            or alert_exists_since(alert_type, ip, window, reference_time=reference_time,
+                                  event_type=cooldown_event_type)):
         return None
     return add_alert(
         alert_type, severity, ip, description, mitre_id, mitre_technique, tactic,
         evidence=evidence, affected_ips=affected_ips or [ip],
         affected_users=affected_users, affected_paths=affected_paths,
         confidence=confidence, remediation=remediation, fingerprint=fingerprint,
+        event_timestamp=reference_time, affected_hosts=affected_hosts,
+        affected_domains=affected_domains,
     )
 
 # ── 1. Brute Force ────────────────────────────────────────────────────────────
@@ -81,7 +120,7 @@ def detect_brute_force():
     results = []
     logs = [log for log in get_logs_since(
         settings.ssh_brute_force_window, status='failed'
-    ) if log.get('event_type') != 'apache_access']
+    ) if log.get('event_type') not in ('apache_access', 'edr', 'dns', 'dhcp', 'sqlserver_audit', 'postgresql_audit')]
     # Group by (ip, event_type) — web request errors are not login failures.
     counts = {}
     for log in logs:
@@ -105,15 +144,19 @@ def detect_brute_force():
 def detect_port_scan():
     results = []
     logs = get_logs_since(PS_WINDOW, event_type='port_scan')
-    counts = {}
+    by_ip = {}
     for log in logs:
-        counts[log["source_ip"]] = counts.get(log["source_ip"], 0) + 1
-    for ip, count in counts.items():
+        by_ip.setdefault(log["source_ip"], []).append(log)
+    for ip, events in by_ip.items():
+        count = len(events)
         if count >= PS_THRESHOLD:
             sev = 'HIGH' if count >= 30 else 'MEDIUM'
             a = _alert('port_scan', sev, ip,
                 f'Port scan from {ip}: {count} ports probed in {PS_WINDOW}min',
-                'T1046', 'Network Service Discovery', 'Discovery')
+                'T1046', 'Network Service Discovery', 'Discovery',
+                evidence=_event_evidence(events), confidence='HIGH',
+                remediation=['Review the source and targeted services', 'Rate-limit or block unauthorized scanning'],
+                window=PS_WINDOW)
             if a: results.append(a)
     return results
 
@@ -126,11 +169,14 @@ def detect_malware_ioc(extra_ips=None):
     for log in logs:
         ip = log["source_ip"]
         if ip in bad and ip not in seen:
-            seen.add(ip)
             a = _alert('malware_ioc', 'CRITICAL', ip,
                 f'Known C2/malware IP {ip} in traffic — matches IOC database',
-                'T1071', 'Application Layer Protocol', 'Command and Control')
-            if a: results.append(a)
+                'T1071', 'Application Layer Protocol', 'Command and Control',
+                evidence=_event_evidence([log]), confidence='HIGH',
+                remediation=['Validate the indicator and traffic context', 'Contain the host if malicious activity is confirmed'])
+            if a:
+                results.append(a)
+                seen.add(ip)
     return results
 
 # ── 4. SQL Injection ──────────────────────────────────────────────────────────
@@ -138,12 +184,14 @@ def detect_sql_injection():
     results = []
     logs = get_logs_since(5, event_type='web_request')
     for log in logs:
-        raw = log.get("raw_log", "").upper()
-        hits = [p for p in SQLI_PATTERNS if p.upper() in raw]
+        raw = unquote_plus(log.get("raw_log", ""))
+        hits = [p for p in SQLI_PATTERNS if re.search(p, raw, re.IGNORECASE)]
         if hits:
             a = _alert('sql_injection', 'HIGH', log["source_ip"],
                 f'SQL injection attempt from {log["source_ip"]}: patterns [{", ".join(hits[:3])}] in request',
-                'T1190', 'Exploit Public-Facing Application', 'Initial Access')
+                'T1190', 'Exploit Public-Facing Application', 'Initial Access',
+                evidence=_event_evidence([log]), confidence='HIGH',
+                remediation=['Review the request and application logs', 'Use parameterized queries and restrict abusive traffic'])
             if a: results.append(a)
     return results
 
@@ -152,12 +200,14 @@ def detect_xss():
     results = []
     logs = get_logs_since(5, event_type='web_request')
     for log in logs:
-        raw = log.get("raw_log", "").lower()
-        hits = [p for p in XSS_PATTERNS if p.lower() in raw]
+        raw = unquote_plus(log.get("raw_log", ""))
+        hits = [p for p in XSS_PATTERNS if re.search(p, raw, re.IGNORECASE)]
         if hits:
             a = _alert('xss_attempt', 'MEDIUM', log["source_ip"],
                 f'XSS attempt from {log["source_ip"]}: patterns [{", ".join(hits[:3])}] detected in payload',
-                'T1059.007', 'JavaScript Execution', 'Execution')
+                'T1059.007', 'JavaScript Execution', 'Execution',
+                evidence=_event_evidence([log]), confidence='HIGH',
+                remediation=['Review the affected endpoint and input', 'Apply context-aware output encoding'])
             if a: results.append(a)
     return results
 
@@ -171,7 +221,9 @@ def detect_privilege_escalation():
         if hits:
             a = _alert('privilege_escalation', 'CRITICAL', log["source_ip"],
                 f'Privilege escalation from {log["source_ip"]} (user: {log["username"]}): cmd [{hits[0]}]',
-                'T1548', 'Abuse Elevation Control Mechanism', 'Privilege Escalation')
+                'T1548', 'Abuse Elevation Control Mechanism', 'Privilege Escalation',
+                evidence=_event_evidence([log]), confidence='HIGH',
+                remediation=['Verify the command and account authorization', 'Revoke unauthorized access and inspect host activity'])
             if a: results.append(a)
     return results
 
@@ -206,7 +258,7 @@ def detect_data_exfiltration():
     """Detect high outbound data volume from a single source IP."""
     results = []
     logs = get_logs_since(10, event_type='data_transfer')
-    ip_bytes = {}
+    ip_events = {}
     for log in logs:
         ip = log["source_ip"]
         try:
@@ -215,15 +267,19 @@ def detect_data_exfiltration():
             bstr = [p for p in raw.split() if p.startswith("bytes=")]
             if bstr:
                 nb = int(bstr[0].split("=")[1])
-                ip_bytes[ip] = ip_bytes.get(ip, 0) + nb
-        except Exception:
-            pass
-    for ip, total in ip_bytes.items():
+                ip_events.setdefault(ip, []).append((log, nb))
+        except Exception as exc:
+            logger.warning("Ignoring malformed transfer byte count (%s)", type(exc).__name__)
+    for ip, events in ip_events.items():
+        total = sum(nb for _, nb in events)
         if total >= EXFIL_BYTES:
             mb = total // 1_000_000
             a = _alert('data_exfiltration', 'CRITICAL', ip,
                 f'Data exfiltration suspected: {ip} transferred {mb}MB outbound in 10min',
-                'T1041', 'Exfiltration Over C2 Channel', 'Exfiltration')
+                'T1041', 'Exfiltration Over C2 Channel', 'Exfiltration',
+                evidence=_event_evidence([log for log, _ in events]), confidence='HIGH',
+                remediation=['Validate the transfer destination and business purpose', 'Contain unauthorized transfers and preserve relevant logs'],
+                window=10)
             if a: results.append(a)
     return results
 
@@ -302,14 +358,12 @@ def detect_ssh_success_after_failures():
             )
             if alert:
                 results.append(alert)
-            break
+                break
     return results
 
 
 def detect_ssh_multi_ip_activity():
-    logs = [log for log in get_logs_since(
-        settings.ssh_multi_activity_window, status='success'
-    ) if log.get('event_type') != 'apache_access']
+    logs = get_logs_since(settings.ssh_multi_activity_window, status='success', event_type='ssh_login')
     by_user = {}
     for log in logs:
         username = log.get('username', '-')
@@ -363,9 +417,7 @@ def _detect_apache_signatures(alert_type, patterns, severity, mitre_id, techniqu
 
 def detect_apache_sql_injection():
     return _detect_apache_signatures(
-        'apache_sql_injection',
-        [r'union\s+select', r"(?:'|%27)\s*(?:or|and)\b", r'\bselect\b.{0,50}\bfrom\b',
-         r'\b(?:drop|insert|update|delete)\s+(?:table|into)\b', r'(?:sleep|benchmark)\s*\('],
+        'apache_sql_injection', SQLI_PATTERNS,
         'HIGH', 'T1190', 'Exploit Public-Facing Application', 'Initial Access',
         ['Block the request at the WAF', 'Review application and database logs', 'Use parameterized queries and validate inputs'],
     )
@@ -373,8 +425,7 @@ def detect_apache_sql_injection():
 
 def detect_apache_xss():
     return _detect_apache_signatures(
-        'apache_xss',
-        [r'<\s*script', r'javascript\s*:', r'on(?:error|load)\s*=', r'alert\s*\(', r'<\s*(?:svg|img)'],
+        'apache_xss', XSS_PATTERNS,
         'MEDIUM', 'T1059.007', 'JavaScript Execution', 'Execution',
         ['Apply context-aware output encoding', 'Review the affected endpoint and input', 'Add or verify a restrictive Content Security Policy'],
     )
@@ -499,8 +550,118 @@ def detect_apache_abnormal_activity():
                 results.append(alert)
     return results
 
+_STRUCTURED_RULES = {
+    'edr': {
+        'malware': ('edr_malware', 'CRITICAL', 'T1204.002', 'Malicious File', 'Execution', 'HIGH'),
+        'ransomware': ('edr_ransomware', 'CRITICAL', 'T1490', 'Inhibit System Recovery', 'Impact', 'HIGH'),
+        'suspicious_process': ('edr_suspicious_process', 'HIGH', 'T1003', 'OS Credential Dumping', 'Credential Access', 'MEDIUM'),
+        'encoded_powershell': ('edr_powershell', 'HIGH', 'T1059.001', 'PowerShell', 'Execution', 'HIGH'),
+        'powershell_bypass': ('edr_powershell', 'HIGH', 'T1059.001', 'PowerShell', 'Execution', 'MEDIUM'),
+        'office_powershell': ('edr_powershell', 'HIGH', 'T1059.001', 'PowerShell', 'Execution', 'MEDIUM'),
+        'malicious_command': ('edr_suspicious_command', 'HIGH', 'T1059', 'Command and Scripting Interpreter', 'Execution', 'MEDIUM'),
+        'unauthorized_remote_tool': ('edr_remote_tool', 'HIGH', 'T1219', 'Remote Access Software', 'Command and Control', 'HIGH'),
+        'process_injection': ('edr_process_injection', 'HIGH', 'T1055', 'Process Injection', 'Defense Evasion', 'HIGH'),
+        'persistence': ('edr_persistence', 'HIGH', 'T1547.001', 'Registry Run Keys / Startup Folder', 'Persistence', 'HIGH'),
+        'privilege_escalation': ('edr_privilege_escalation', 'HIGH', 'T1548', 'Abuse Elevation Control Mechanism', 'Privilege Escalation', 'HIGH'),
+        'endpoint_isolation': ('edr_isolation', 'MEDIUM', '', '', '', 'HIGH'),
+    },
+    'dns': {
+        'suspicious_domain': ('dns_suspicious_domain', 'HIGH', 'T1071.004', 'DNS', 'Command and Control', 'MEDIUM'),
+        'tunneling': ('dns_tunneling', 'HIGH', 'T1071.004', 'DNS', 'Command and Control', 'HIGH'),
+        'dga': ('dns_dga', 'HIGH', 'T1568.002', 'Domain Generation Algorithms', 'Command and Control', 'MEDIUM'),
+        'query_volume': ('dns_query_volume', 'MEDIUM', 'T1071.004', 'DNS', 'Command and Control', 'MEDIUM'),
+        'txt_burst': ('dns_txt_query_burst', 'MEDIUM', 'T1071.004', 'DNS', 'Command and Control', 'MEDIUM'),
+        'nxdomain_burst': ('dns_nxdomain_burst', 'MEDIUM', 'T1568.002', 'Domain Generation Algorithms', 'Command and Control', 'MEDIUM'),
+    },
+    'dhcp': {
+        'unexpected_assignment': ('dhcp_unexpected_assignment', 'MEDIUM', 'T1557.003', 'DHCP Spoofing', 'Credential Access', 'MEDIUM'),
+        'ip_conflict': ('dhcp_ip_conflict', 'HIGH', 'T1557.003', 'DHCP Spoofing', 'Credential Access', 'HIGH'),
+        'rogue_server': ('dhcp_rogue_server', 'HIGH', 'T1557.003', 'DHCP Spoofing', 'Credential Access', 'HIGH'),
+        'short_lease': ('dhcp_suspicious_lease', 'MEDIUM', 'T1557.003', 'DHCP Spoofing', 'Credential Access', 'MEDIUM'),
+        'long_lease': ('dhcp_suspicious_lease', 'MEDIUM', 'T1557.003', 'DHCP Spoofing', 'Credential Access', 'MEDIUM'),
+    },
+    'sqlserver_audit': {
+        'unusual_login': ('database_unusual_login', 'HIGH', 'T1110.001', 'Password Guessing', 'Credential Access', 'HIGH'),
+        'privilege_change': ('database_privilege_change', 'HIGH', 'T1098', 'Account Manipulation', 'Persistence', 'HIGH'),
+        'bulk_export': ('database_bulk_export', 'HIGH', 'T1213', 'Data from Information Repositories', 'Collection', 'HIGH'),
+        'sql_injection': ('database_sql_injection', 'HIGH', 'T1190', 'Exploit Public-Facing Application', 'Initial Access', 'HIGH'),
+        'suspicious_query': ('database_suspicious_query', 'HIGH', 'T1059.003', 'Windows Command Shell', 'Execution', 'HIGH'),
+        'destructive_operation': ('database_destructive_operation', 'CRITICAL', 'T1485', 'Data Destruction', 'Impact', 'HIGH'),
+        'unauthorized_sensitive_access': ('database_sensitive_access', 'CRITICAL', 'T1005', 'Data from Local System', 'Collection', 'HIGH'),
+        'sensitive_data_access': ('database_sensitive_data_access', 'HIGH', 'T1005', 'Data from Local System', 'Collection', 'MEDIUM'),
+        'bulk_access': ('database_bulk_access', 'HIGH', 'T1213', 'Data from Information Repositories', 'Collection', 'MEDIUM'),
+    },
+}
+_STRUCTURED_RULES['postgresql_audit'] = {
+    **_STRUCTURED_RULES['sqlserver_audit'],
+    'suspicious_query': ('database_suspicious_query', 'HIGH', 'T1059.004', 'Unix Shell', 'Execution', 'HIGH'),
+}
+
+_STRUCTURED_REMEDIATION = {
+    'malware': ['Quarantine the file and verify its hash against approved test artifacts', 'Review the process tree and endpoint activity'],
+    'ransomware': ['Isolate the endpoint if encryption activity is confirmed', 'Preserve recovery data and inspect recent process execution'],
+    'suspicious_process': ['Verify whether the security utility is approved on this endpoint', 'Review its process tree, output files, and credential-access activity'],
+    'encoded_powershell': ['Review the decoded script and parent process', 'Restrict encoded PowerShell where not operationally required'],
+    'powershell_bypass': ['Confirm the process owner and approved administration workflow', 'Review the complete command line and resulting child processes'],
+    'office_powershell': ['Inspect the Office document and child process chain', 'Block untrusted Office child-process execution'],
+    'malicious_command': ['Inspect the command arguments and downloaded content', 'Contain the endpoint if execution is unauthorized'],
+    'unauthorized_remote_tool': ['Confirm tool approval and owner', 'Remove unauthorized remote access and review its sessions'],
+    'process_injection': ['Inspect the source and target process memory activity', 'Isolate the endpoint if unauthorized injection is confirmed'],
+    'persistence': ['Review the Run key or scheduled task definition', 'Remove unauthorized startup configuration and validate the parent process'],
+    'privilege_escalation': ['Validate the token transition or privilege assignment', 'Revoke unauthorized privileges and inspect the initiating process'],
+    'endpoint_isolation': ['Confirm the endpoint is isolated and record the response action'],
+    'suspicious_domain': ['Review the domain and DNS response context', 'Block the domain only after validating the indicator'],
+    'tunneling': ['Inspect query labels, TXT payload patterns, and resolver logs', 'Restrict the originating host if covert DNS is confirmed'],
+    'dga': ['Review the queried domain and surrounding endpoint events', 'Check resolver telemetry for related generated domains'],
+    'query_volume': ['Review the source host and destination domains', 'Apply rate controls only if the query burst is unauthorized'],
+    'txt_burst': ['Inspect TXT query names and response sizes', 'Investigate the originating host for DNS-based data transfer'],
+    'nxdomain_burst': ['Review failed domain patterns and the requesting process', 'Check for repeated generated-domain lookups'],
+    'unexpected_assignment': ['Compare the client assignment with DHCP lease history', 'Verify the MAC address and authorized server'],
+    'ip_conflict': ['Inspect both DHCP leases and client identities', 'Resolve the conflicting reservation after validating ownership'],
+    'rogue_server': ['Identify and disable the unauthorized DHCP server', 'Review affected leases and network changes'],
+    'short_lease': ['Validate the lease policy and requesting client', 'Investigate repeated short lease churn'],
+    'long_lease': ['Validate the lease policy and DHCP server configuration', 'Correct lease duration if it exceeds the approved range'],
+    'unusual_login': ['Review database authentication logs for the user and source', 'Apply account lockout and credential rotation policy as appropriate'],
+    'privilege_change': ['Verify the database principal and change authorization', 'Revoke unauthorized role or privilege changes'],
+    'bulk_export': ['Validate the export destination and requesting principal', 'Restrict export permissions and preserve the audit trail'],
+    'sql_injection': ['Review the statement and the application path that submitted it', 'Use parameterized queries and inspect affected accounts or objects'],
+    'suspicious_query': ['Review the database-specific command or function and its execution context', 'Restrict unsafe database features if not required'],
+    'destructive_operation': ['Confirm whether the destructive statement was approved', 'Preserve audit logs and restore data only through the approved recovery process'],
+    'unauthorized_sensitive_access': ['Investigate the denied sensitive-object access attempt', 'Review grants, account activity, and repeated access attempts'],
+    'sensitive_data_access': ['Verify the user, object classification, and business purpose', 'Review related queries and data-access policy'],
+    'bulk_access': ['Validate the query, principal, and returned row volume', 'Review data export controls and the application workload'],
+}
+
+
+def detect_structured_sources():
+    results = []
+    for source, rules in _STRUCTURED_RULES.items():
+        logs = get_logs_since(settings.structured_detection_window, event_type=source)
+        for action, ip, explanation, events in structured_matches(source, logs):
+            alert_type, severity, mitre_id, technique, tactic, confidence = rules[action]
+            entities = [structured_event_data(event) for event in events] if source == 'dns' else []
+            alert = _alert(
+                alert_type, severity, ip,
+                f'{source}: {explanation}',
+                mitre_id, technique, tactic, evidence=_event_evidence(events),
+                affected_users=sorted({e['username'] for e in events if e['username'] not in ('', '-')}),
+                affected_paths=sorted({e['path'] for e in events if e['path']}),
+                affected_hosts=sorted({e['hostname'] for e in events if e.get('hostname')}),
+                affected_domains=sorted({
+                    (item.get('query_name') or item.get('path', '')).strip().lower().rstrip('.')
+                    for item in entities if item and isinstance(item.get('query_name') or item.get('path'), str)
+                    and (item.get('query_name') or item.get('path', '')).strip()
+                }) if source == 'dns' else [],
+                confidence=confidence, remediation=_STRUCTURED_REMEDIATION[action],
+                window=settings.structured_detection_window, cooldown_event_type=source,
+            )
+            if alert:
+                results.append(alert)
+    return results
+
+
 # ── Run All ───────────────────────────────────────────────────────────────────
-def run_all():
+def run_all(*, strict=False):
     alerts = []
     for fn in [detect_brute_force, detect_port_scan, detect_malware_ioc,
                detect_sql_injection, detect_xss, detect_privilege_escalation,
@@ -510,53 +671,11 @@ def run_all():
                detect_apache_sql_injection, detect_apache_xss,
                detect_apache_traversal_lfi, detect_apache_sensitive_path_probing,
                detect_apache_suspicious_methods, detect_apache_404_bursts,
-               detect_apache_abnormal_activity]:
+               detect_apache_abnormal_activity, detect_structured_sources]:
         try:
             alerts.extend(fn() or [])
-        except Exception as e:
-            print(f"[detection] {fn.__name__} error: {e}")
+        except Exception as exc:
+            logger.error("Detection function %s failed (%s)", fn.__name__, type(exc).__name__)
+            if strict:
+                raise
     return alerts
-
-# ── Run Force (simulation — always creates alert, bypasses dedup) ─────────────
-def run_all_force(attack_type=None):
-    """Used by simulator — skips dedup so every simulation shows an alert."""
-    from database.store import add_alert
-    import time
-
-    # Map attack type to alert params
-    FORCE_MAP = {
-        'brute_force':         ('brute_force',        'HIGH',     'T1110', 'Brute Force',                  'Credential Access'),
-        'port_scan':           ('port_scan',           'MEDIUM',   'T1046', 'Network Service Discovery',    'Discovery'),
-        'malware':             ('malware_ioc',         'CRITICAL', 'T1071', 'Application Layer Protocol',  'Command and Control'),
-        'sql_injection':       ('sql_injection',       'HIGH',     'T1190', 'Exploit Public-Facing App',    'Initial Access'),
-        'xss':                 ('xss_attempt',         'MEDIUM',   'T1059.007', 'JavaScript Execution',    'Execution'),
-        'privilege_escalation':('privilege_escalation','CRITICAL', 'T1548', 'Abuse Elevation Control',     'Privilege Escalation'),
-        'lateral_movement':    ('lateral_movement',    'HIGH',     'T1021', 'Remote Services',             'Lateral Movement'),
-        'data_exfiltration':   ('data_exfiltration',   'CRITICAL', 'T1041', 'Exfiltration Over C2 Channel','Exfiltration'),
-    }
-
-    from database.store import get_logs_since
-    logs = get_logs_since(2)
-    ip = logs[-1]['source_ip'] if logs else '10.0.0.44'
-
-    created = []
-    targets = [attack_type] if attack_type and attack_type != 'mixed' else list(FORCE_MAP.keys())
-
-    for t in targets:
-        if t not in FORCE_MAP:
-            continue
-        atype, sev, mid, mtech, tactic = FORCE_MAP[t]
-        desc_map = {
-            'brute_force':          f'[SIM] Brute force: multiple failed logins from {ip}',
-            'port_scan':            f'[SIM] Port scan: {ip} probed 20 ports',
-            'malware':              f'[SIM] Malware C2 beacon detected from {ip}',
-            'sql_injection':        f'[SIM] SQL injection payload in request from {ip}',
-            'xss':                  f'[SIM] XSS payload detected in request from {ip}',
-            'privilege_escalation': f'[SIM] Privilege escalation attempt by user on {ip}',
-            'lateral_movement':     f'[SIM] Lateral movement: {ip} accessed 4 accounts',
-            'data_exfiltration':    f'[SIM] Data exfiltration: {ip} sent 7MB outbound',
-        }
-        a = add_alert(atype, sev, ip, desc_map.get(t, f'[SIM] {t} from {ip}'), mid, mtech, tactic)
-        created.append(a)
-
-    return created

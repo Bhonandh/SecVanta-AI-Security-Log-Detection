@@ -80,3 +80,9 @@ def test_ssh_success_without_prior_failures_does_not_alert(isolated_store):
     assert engine.detect_ssh_success_after_failures() == []
     assert engine.detect_ssh_password_spraying() == []
     assert engine.detect_ssh_invalid_user_abuse() == []
+
+
+def test_ssh_multi_ip_activity_ignores_non_ssh_logins(isolated_store):
+    for index in range(settings.ssh_multi_ip_threshold):
+        store.add_log(f"192.0.2.{index + 10}", "ftp_login", "alice", "success")
+    assert engine.detect_ssh_multi_ip_activity() == []

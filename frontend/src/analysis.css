@@ -1,0 +1,52 @@
+.analysis-workspace { container-type: inline-size; min-width: 0; margin-bottom: 0; }
+.analysis-layout { display: grid; grid-template-columns: minmax(200px, 250px) minmax(0, 1fr); gap: 20px; }
+.analysis-main, .analysis-form label { min-width: 0; }
+.analysis-form input, .analysis-form select, .analysis-form textarea { max-width: 100%; }
+.analysis-history { border-right: 1px solid #263349; padding-right: 16px; max-height: 700px; overflow-y: auto; }
+.analysis-history h3 { margin: 0 0 10px; font: 700 12px/1.4 Manrope, sans-serif; }
+.analysis-results h3 { margin: 0 0 12px; }
+.analysis-history-item { border: 1px solid #263349; border-radius: 8px; margin-bottom: 8px; padding: 10px; }
+.analysis-history-item.selected { border-color: #45a5e8; }
+.history-open { display: block; width: 100%; text-align: left; background: none; border: 0; color: inherit; cursor: pointer; }
+.history-open small { display: block; color: #97a7bf; margin-top: 5px; overflow-wrap: anywhere; }
+.history-actions { display: flex; gap: 12px; margin-top: 7px; }
+.history-actions button, .analysis-link { background: none; border: 0; color: #70c4ff; padding: 0; cursor: pointer; }
+.analysis-form { display: grid; gap: 12px; }
+.analysis-form label { display: grid; gap: 6px; color: #93a2b6; font-size: 11.5px; line-height: 1.5; }
+.analysis-form input, .analysis-form select, .analysis-form textarea { font-family: inherit; font-size: 12.5px; font-weight: 400; line-height: 1.5; }
+.analysis-form input::file-selector-button { font: inherit; line-height: inherit; }
+.analysis-form select option { font: inherit; }
+.analysis-form textarea::placeholder { font: inherit; }
+.analysis-form .button { justify-self: start; }
+.analysis-results { margin-top: 25px; }
+.analysis-results > p { overflow-wrap: anywhere; }
+.analysis-counts { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 24px; }
+.analysis-counts > div { background: #111d2d; border: 1px solid #263349; border-radius: 7px; padding: 8px 12px; min-width: 90px; }
+.analysis-counts b, .analysis-counts small { display: block; }
+.analysis-counts small { color: #97a7bf; }
+.analysis-finding, .analysis-unmatched { border: 1px solid #263349; border-radius: 8px; padding: 12px; margin: 10px 0; overflow-wrap: anywhere; }
+.analysis-finding summary, .analysis-unmatched summary { cursor: pointer; }
+.analysis-finding summary { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.analysis-finding summary span { color: #aab9ce; margin-left: 0; text-align: right; }
+.analysis-evidence { border-left: 3px solid #42b6cd; background: #101c2a; padding: 10px; margin: 8px 0; }
+.analysis-evidence pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0 0; }
+.analysis-report-backdrop { position: fixed; inset: 0; z-index: 25; display: grid; place-items: center; padding: 18px; background: #03070bc9; }
+.analysis-report-dialog { width: min(1120px, 100%); max-height: 94vh; display: flex; flex-direction: column; background: #0f1722; border: 1px solid #34445a; border-radius: 14px; box-shadow: 0 25px 90px #000b; }
+.analysis-report-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 14px 18px; border-bottom: 1px solid #263349; }
+.analysis-report-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; }
+.analysis-report-actions h2 { margin: 0 8px 0 0; font: 700 16px Manrope, sans-serif; overflow-wrap: anywhere; }
+.analysis-report-scroll { overflow: auto; padding: 0 20px; }
+.analysis-report-scroll .analysis-results { margin-top: 16px; }
+.analysis-report-footer { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; padding: 12px 18px; border-top: 1px solid #263349; }
+.analysis-original-lines { max-height: 360px; overflow: auto; }
+@container (max-width: 600px) {
+  .analysis-layout { grid-template-columns: 1fr; }
+  .analysis-history { border-right: 0; border-bottom: 1px solid #263349; padding: 0 0 12px; max-height: 240px; }
+}
+@media (max-width: 720px) {
+  .analysis-report-backdrop { padding: 6px; }
+  .analysis-report-dialog { max-height: 98vh; }
+  .analysis-report-header { padding: 10px; }
+  .analysis-report-scroll { padding: 0 12px; }
+  .analysis-report-footer { justify-content: flex-start; padding: 10px; }
+}

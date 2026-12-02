@@ -1,4 +1,4 @@
-"""SentinelAI FastAPI application."""
+"""SecVanta FastAPI application."""
 import csv
 import io
 import json
@@ -6,9 +6,11 @@ import os
 import re
 import threading
 import time
+from bisect import bisect_right
 from datetime import datetime, timezone
 from typing import Literal
 from contextlib import asynccontextmanager
+from functools import partial
 from urllib.parse import urlparse
 from xml.sax.saxutils import escape
 
@@ -22,6 +24,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field, IPvAnyAddress, field_validator
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import getSampleStyleSheet
@@ -30,13 +33,15 @@ import secrets
 
 from config import settings
 from database import store
-from detections.engine import run_all, run_all_force
+from detections.engine import run_all
 from incidents.service import correlate_alerts
 from ai_engine.analyst import analyze_alert
 from ai_engine.providers import analyze_incident
 from intelligence import intel
 from intelligence.intel import check_ip
 from collectors.collector import SIM_MAP, parse_auth_log_text, parse_apache_access_log_text
+from collectors.structured import parse_structured_log_text
+from collectors.mixed import parse_mixed_log_text, StructuredFormats
 
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 MAX_UPLOAD_REQUEST_BYTES = MAX_UPLOAD_BYTES + 64 * 1024
@@ -44,6 +49,7 @@ security = HTTPBasic(auto_error=False)
 _rate_hits = {}
 _rate_lock = threading.Lock()
 _auth_failures = {}
+_AUTH_LOCKOUT_SECONDS = 60
 
 
 class UploadBodyLimitMiddleware:
@@ -54,7 +60,7 @@ class UploadBodyLimitMiddleware:
 
     async def __call__(self, scope, receive, send):
         if (scope.get("type") != "http" or scope.get("method") != "POST"
-                or scope.get("path") not in {"/api/ingest/ssh", "/api/ingest/apache"}):
+                or scope.get("path") not in {"/api/ingest/ssh", "/api/ingest/apache", "/api/analysis"}):
             await self.app(scope, receive, send)
             return
 
@@ -100,30 +106,41 @@ class UploadBodyLimitMiddleware:
         await send({"type": "http.response.body", "body": body})
 
 
-def _auth_rate_limited(client_ip):
+def _auth_rate_limited(key):
     now = time.time()
     with _rate_lock:
-        failures = [stamp for stamp in _auth_failures.get(client_ip, []) if now - stamp < settings.rate_window]
-        if len(failures) >= 10:
-            _auth_failures[client_ip] = failures
+        failures, blocked_until = _auth_failures.get(key, ([], 0))
+        if blocked_until > now:
             return True
+        if blocked_until:
+            failures = []
+        failures = [stamp for stamp in failures if now - stamp < settings.rate_window]
         failures.append(now)
-        _auth_failures[client_ip] = failures
+        if len(failures) >= 10:
+            _auth_failures[key] = (failures, now + _AUTH_LOCKOUT_SECONDS)
+            return True
+        _auth_failures[key] = (failures, 0)
         return False
 
 
 def require_auth(request: Request, credentials: HTTPBasicCredentials | None = Depends(security)):
     if len(settings.auth_password) < 12:
         raise HTTPException(status_code=503, detail="Set SENTINEL_PASSWORD before using protected endpoints")
+    ip = request.client.host if request.client else "unknown"
+    username = credentials.username if credentials else ""
+    key = (ip, username)
+    with _rate_lock:
+        _, blocked_until = _auth_failures.get(key, ([], 0))
+        if blocked_until > time.time():
+            raise HTTPException(status_code=429, detail="Too many authentication failures")
     if (credentials is None
             or not secrets.compare_digest(credentials.username, settings.auth_username)
             or not secrets.compare_digest(credentials.password, settings.auth_password)):
-        ip = request.client.host if request.client else "unknown"
-        if _auth_rate_limited(ip):
+        if _auth_rate_limited(key):
             raise HTTPException(status_code=429, detail="Too many authentication failures")
         raise HTTPException(status_code=401, detail="Invalid credentials", headers={"WWW-Authenticate": "Basic"})
     with _rate_lock:
-        _auth_failures.pop(request.client.host if request.client else "unknown", None)
+        _auth_failures.pop(key, None)
     return credentials.username
 
 
@@ -139,9 +156,7 @@ def _check_rate(client_ip):
         return True
 
 
-def _ingest_alerts():
-    alerts = run_all()
-    incidents = correlate_alerts(alerts) if alerts else []
+def _enrich_incidents(incidents):
     if intel.VT_KEY or intel.ABUSE_KEY:
         for incident in incidents:
             intel_results = {}
@@ -149,7 +164,6 @@ def _ingest_alerts():
                 intel_results[ip] = check_ip(ip)
             if intel_results:
                 store.update_incident(incident["id"], actor="system", threat_intel=intel_results)
-    return alerts
 
 
 async def _read_log_payload(request: Request, file: UploadFile | None = None, text: str | None = None):
@@ -184,22 +198,6 @@ async def _read_log_payload(request: Request, file: UploadFile | None = None, te
             raise HTTPException(status_code=413, detail="Pasted log text exceeds 5 MiB limit")
         return text
     return (await request.body()).decode("utf-8", errors="replace")
-
-
-def _persist_parsed_events(events, parser_type):
-    inserted, duplicates = 0, 0
-    for event in events:
-        base = (event["source_ip"], event["event_type"], event["username"], event["status"], event["raw_log"])
-        if parser_type == "ssh":
-            log, created = store.add_log(*base, timestamp=event["timestamp"], hostname=event["hostname"],
-                                         auth_method=event["auth_method"], event_action=event["event_action"], deduplicate=True)
-        else:
-            log, created = store.add_log(*base, timestamp=event["timestamp"], method=event["method"],
-                                         path=event["path"], status_code=event["status_code"],
-                                         user_agent=event["user_agent"], deduplicate=True)
-        inserted += int(created)
-        duplicates += int(not created)
-    return inserted, duplicates
 
 
 class LogIngest(BaseModel):
@@ -246,6 +244,181 @@ class IncidentNote(BaseModel):
         return value
 
 
+class BatchRename(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=200)
+
+    @field_validator("name")
+    @classmethod
+    def trim_name(cls, value):
+        if not value.strip():
+            raise ValueError("Name must not be blank")
+        return value.strip()
+
+
+_ANALYSIS_PARSERS = {
+    "ssh": parse_auth_log_text,
+    "apache": parse_apache_access_log_text,
+    **{source: partial(parse_structured_log_text, source=source)
+       for source in ("edr", "dns", "dhcp", "sqlserver", "postgresql")},
+}
+
+
+_SOURCE_IDS = {
+    "ssh": "ssh", "apache": "apache", "edr": "edr", "dns": "dns",
+    "dhcp": "dhcp", "sqlserver": "sqlserver", "postgresql": "postgresql",
+}
+
+
+def _parse_single_source(text, source_type):
+    parser = _ANALYSIS_PARSERS[source_type]
+    source_id = _SOURCE_IDS[source_type]
+    events, errors, ignored = [], [], 0
+    formats = StructuredFormats()
+    line_results = []
+    lines = text.splitlines()
+    counts = {source_id: {"lines": 0, "parsed": 0, "ingested": 0,
+                           "duplicates": 0, "ignored": 0, "errors": 0}}
+    for line_number, raw_line in enumerate(lines, 1):
+        counts[source_id]["lines"] += 1
+        if not raw_line.strip():
+            ignored += 1
+            counts[source_id]["ignored"] += 1
+            line_results.append({"line_number": line_number, "source": source_id,
+                                 "status": "ignored", "raw_line": raw_line})
+            continue
+        converted = formats.parse(raw_line, source_id) if source_id in {
+            "edr", "dns", "dhcp", "sqlserver", "postgresql"
+        } else None
+        if converted and converted[3] == "csv_header":
+            ignored += 1
+            counts[source_id]["ignored"] += 1
+            line_results.append({"line_number": line_number, "source": source_id,
+                                 "status": "ignored", "raw_line": raw_line, "format": "csv_header"})
+            continue
+        if converted:
+            _, parsed, parse_errors, format_name = converted
+            source_ignored = 0
+        else:
+            parsed, parse_errors, source_ignored, _ = parser(raw_line)
+            format_name = "syslog" if source_id == "ssh" else "apache" if source_id == "apache" else "json"
+        if parsed:
+            event = parsed[0]
+            event["_analysis_line_number"] = line_number
+            event["_analysis_source"] = source_id
+            events.append(event)
+            counts[source_id]["parsed"] += 1
+            line_results.append({"line_number": line_number, "source": source_id,
+                                 "status": "parsed", "raw_line": raw_line, "format": format_name})
+        elif parse_errors:
+            for item in parse_errors:
+                errors.append({"line": line_number, "source": source_id, "message": item["message"]})
+            counts[source_id]["errors"] += 1
+            line_results.append({"line_number": line_number, "source": source_id,
+                                 "status": "error", "raw_line": raw_line,
+                                 "error": parse_errors[0]["message"], "format": format_name})
+        else:
+            ignored += source_ignored
+            counts[source_id]["ignored"] += 1
+            line_results.append({"line_number": line_number, "source": source_id,
+                                 "status": "ignored", "raw_line": raw_line, "format": format_name})
+    return events, errors, ignored, len(lines), line_results, counts
+
+
+def _process_analysis(source, source_type, name):
+    if source_type == "mixed":
+        events, errors, ignored, lines_read, line_results, counts = parse_mixed_log_text(source)
+    else:
+        events, errors, ignored, lines_read, line_results, counts = _parse_single_source(source, source_type)
+    return _process_analysis_events(
+        events, source_type, name, lines_read, errors, ignored,
+        input_text=source, line_results=line_results, source_counts=counts,
+    )
+
+
+def _detect_batch(batch_id, timestamps):
+    correlated = {}
+    if not timestamps:
+        return correlated
+    new_times = sorted(store._timestamp_epoch(value) for value in timestamps)
+    window_seconds = 60 * max(
+        10, settings.ssh_brute_force_window, settings.ssh_password_spray_window,
+        settings.ssh_invalid_user_window, settings.ssh_success_failure_window,
+        settings.ssh_multi_activity_window, settings.apache_sensitive_path_window,
+        settings.apache_signature_window, settings.apache_activity_window,
+        settings.structured_detection_window,
+    )
+    end = datetime.fromtimestamp(new_times[-1] + window_seconds, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    anchors = store.get_event_timestamps(min(timestamps), end)
+    for timestamp in anchors:
+        epoch = store._timestamp_epoch(timestamp)
+        nearest = bisect_right(new_times, epoch) - 1
+        if nearest < 0 or new_times[nearest] < epoch - window_seconds:
+            continue
+        with store.analysis_window(batch_id, timestamp):
+            for alert in run_all(strict=True):
+                existing_ids = {item["id"] for item in store.get_incidents(limit=1000)}
+                incidents = correlate_alerts([alert])
+                correlated.update({incident["id"]: incident for incident in incidents})
+                relation = "existing" if incidents and incidents[0]["id"] in existing_ids else "new"
+                store.link_analysis_alert(batch_id, alert["id"], relation)
+    store.snapshot_analysis_incidents(batch_id)
+    return correlated
+
+
+def _process_analysis_events(events, source_type, name, lines_read, errors, ignored, deduplicate=True,
+                             input_text="", line_results=None, source_counts=None):
+    line_results = line_results or []
+    source_counts = source_counts or {}
+    line_by_number = {item["line_number"]: item for item in line_results}
+    with store.atomic():
+        batch_id = store.create_analysis_batch(
+            source_type, name, lines_read, 0, 0, ignored, errors,
+            input_text=input_text, source_counts=source_counts,
+        )
+        ingested = duplicates = 0
+        timestamps = set()
+        for event in events:
+            line_number = event.get("_analysis_line_number")
+            source_id = event.get("_analysis_source", source_type)
+            log_result = store.add_log(
+                event["source_ip"], event["event_type"], event["username"], event["status"],
+                event["raw_log"], timestamp=event.get("timestamp"),
+                hostname=event.get("hostname", ""), auth_method=event.get("auth_method", ""),
+                event_action=event.get("event_action", ""), method=event.get("method", ""),
+                path=event.get("path", ""), status_code=event.get("status_code"),
+                user_agent=event.get("user_agent", ""), deduplicate=deduplicate,
+                structured_data_json=event.get("structured_data_json", ""),
+            )
+            log, created = log_result if deduplicate else (log_result, True)
+            store.link_analysis_event(batch_id, log["id"], created, line_number, source_id)
+            if line_number in line_by_number:
+                line_by_number[line_number]["log_id"] = log["id"]
+                line_by_number[line_number]["status"] = "ingested" if created else "duplicate"
+            source_counts.setdefault(source_id, {"lines": 0, "parsed": 0, "ingested": 0,
+                                                  "duplicates": 0, "ignored": 0, "errors": 0})
+            source_counts[source_id]["ingested"] += int(created)
+            source_counts[source_id]["duplicates"] += int(not created)
+            ingested += int(created)
+            duplicates += int(not created)
+            if created:
+                timestamps.add(log["timestamp"])
+        store.finish_analysis_batch(batch_id, ingested, duplicates)
+        store.save_analysis_lines(batch_id, line_results, source_counts)
+        correlated = _detect_batch(batch_id, timestamps)
+        batch = store.get_analysis_batch(batch_id)
+    _enrich_incidents(correlated.values())
+    return batch
+
+
+def _process_ingestion(source, parser_type):
+    batch = _process_analysis(source, parser_type, f"{parser_type.upper()} analysis")
+    result = {key: batch[key] for key in
+            ("lines_read", "ingested", "duplicates", "ignored", "errors", "alerts_created")}
+    result["batch_id"] = batch["id"]
+    return result
+
+
 @asynccontextmanager
 async def lifespan(_app):
     store.get_stats()
@@ -253,7 +426,7 @@ async def lifespan(_app):
     yield
 
 
-app = FastAPI(title="SentinelAI", version="3.0.0", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+app = FastAPI(title="SecVanta", version="3.0.0", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 app.add_middleware(UploadBodyLimitMiddleware)
 api = APIRouter(prefix="/api", dependencies=[Depends(require_auth)])
 
@@ -273,7 +446,13 @@ async def validation_error_handler(_request, exc):
 async def security_headers_and_origin_check(request: Request, call_next):
     if request.method in {"POST", "PUT", "PATCH", "DELETE"} and request.url.path.startswith("/api/"):
         origin = request.headers.get("origin")
-        if origin and urlparse(origin).netloc != request.headers.get("host", ""):
+        allowed_origins = {
+            value.strip().rstrip("/")
+            for value in os.getenv("SENTINEL_ALLOWED_ORIGINS", "").split(",")
+            if value.strip()
+        }
+        if (origin and origin.rstrip("/") not in allowed_origins
+                and urlparse(origin).netloc != request.headers.get("host", "")):
             return JSONResponse(status_code=403, content={"error": "Cross-origin request rejected"})
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
@@ -294,12 +473,215 @@ def protected_openapi():
 @app.get("/docs", dependencies=[Depends(require_auth)], include_in_schema=False)
 def protected_docs():
     from fastapi.openapi.docs import get_swagger_ui_html
-    return get_swagger_ui_html(openapi_url="/openapi.json", title="SentinelAI API")
+    return get_swagger_ui_html(openapi_url="/openapi.json", title="SecVanta API")
 
 
 @api.get("/stats")
 def stats():
     return store.get_stats()
+
+
+@api.get("/dashboard/records")
+def dashboard_records(
+    kind: Literal["events", "findings", "critical", "incidents"],
+    limit: int = Query(default=25, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    search: str | None = Query(default=None, max_length=200),
+    source: Literal["ssh_login", "apache_access", "edr", "dns", "dhcp", "sqlserver_audit", "postgresql_audit"] | None = None,
+    severity: Literal["CRITICAL", "HIGH", "MEDIUM", "LOW"] | None = None,
+    status: Literal["New", "Open", "Investigating", "success", "failed", "unknown"] | None = None,
+):
+    return store.get_dashboard_records(
+        kind, limit=limit, offset=offset, search=search, source=source,
+        severity=severity, status=status,
+    )
+
+
+@api.get("/dashboard/event-counts")
+def dashboard_event_counts():
+    return store.get_event_source_counts()
+
+
+@api.get("/analysis")
+def analysis_history(limit: int = Query(default=100, ge=1, le=500),
+                     offset: int = Query(default=0, ge=0)):
+    return store.list_analysis_batches(limit=limit, offset=offset)
+
+
+@api.post("/analysis", status_code=201)
+async def create_analysis(request: Request, source: Literal["ssh", "apache", "edr", "dns", "dhcp", "sqlserver", "postgresql", "mixed"]):
+    if not _check_rate(request.client.host if request.client else "unknown"):
+        raise HTTPException(status_code=429, detail="Rate limit exceeded")
+    text = await _read_log_payload(request)
+    if not isinstance(text, str) or not text.strip():
+        raise HTTPException(status_code=400, detail="Provide log text or upload a file")
+    name = f"{source.upper()} analysis"
+    if "multipart/form-data" in request.headers.get("content-type", ""):
+        form = await request.form()
+        upload = form.get("file")
+        filename = getattr(upload, "filename", "")
+        supplied_name = form.get("name")
+        if isinstance(supplied_name, str) and supplied_name.strip():
+            name = supplied_name.strip()
+        elif filename:
+            name = filename
+    elif "application/json" in request.headers.get("content-type", ""):
+        body = await request.json()
+        if isinstance(body, dict) and isinstance(body.get("name"), str) and body["name"].strip():
+            name = body["name"].strip()
+    if len(name) > 200:
+        raise HTTPException(status_code=422, detail="Analysis name must be at most 200 characters")
+    return await run_in_threadpool(_process_analysis, text, source, name)
+
+
+@api.get("/analysis/{batch_id}")
+def analysis_detail(batch_id: str):
+    batch = store.get_analysis_batch(batch_id)
+    if not batch:
+        raise HTTPException(status_code=404, detail="Analysis not found")
+    return batch
+
+
+@api.patch("/analysis/{batch_id}")
+def analysis_rename(batch_id: str, body: BatchRename):
+    if not store.rename_analysis_batch(batch_id, body.name):
+        raise HTTPException(status_code=404, detail="Analysis not found")
+    return store.get_analysis_batch(batch_id)
+
+
+@api.delete("/analysis/{batch_id}")
+def analysis_delete(batch_id: str):
+    if not store.delete_analysis_batch(batch_id):
+        raise HTTPException(status_code=404, detail="Analysis not found")
+    return {"ok": True}
+
+
+def _analysis_csv(batch):
+    output = io.StringIO()
+    fields = ("record_type", "batch_id", "created_at", "line_number", "source", "format", "status",
+              "raw_line", "finding_id", "alert_type", "severity", "confidence",
+              "description", "mitre_id", "incident_id", "evidence")
+    writer = csv.DictWriter(output, fieldnames=fields)
+    writer.writeheader()
+
+    def safe(value):
+        if isinstance(value, (dict, list)):
+            value = json.dumps(value, ensure_ascii=False)
+        value = str(value or "")
+        return "'" + value if value.startswith(("=", "+", "-", "@", "\t", "\r")) else value
+
+    for line in batch.get("line_results", []):
+        writer.writerow({
+            "record_type": "input_line", "batch_id": batch["id"], "created_at": batch["created_at"],
+            "line_number": line["line_number"], "source": line.get("source") or "unclassified",
+            "format": line.get("format", ""), "status": line["status"], "raw_line": safe(line.get("raw_line")),
+        })
+    for alert in batch.get("alerts", []):
+        writer.writerow({
+            "record_type": "finding", "batch_id": batch["id"], "created_at": batch["created_at"],
+            "finding_id": alert["id"], "alert_type": alert["alert_type"],
+            "severity": alert["severity"], "confidence": alert["confidence"],
+            "description": safe(alert["description"]), "mitre_id": alert["mitre_id"],
+            "incident_id": alert.get("incident_id"),
+            "evidence": safe([item.get("raw_log", "") for item in alert.get("evidence", [])]),
+        })
+    for error in batch.get("errors", []):
+        writer.writerow({
+            "record_type": "error", "batch_id": batch["id"], "created_at": batch["created_at"],
+            "line_number": error.get("line"), "source": error.get("source") or "",
+            "status": "error", "description": safe(error.get("message")),
+        })
+    return output.getvalue()
+
+
+def _analysis_pdf(batch):
+    output = io.BytesIO()
+    styles = getSampleStyleSheet()
+    story = [
+        Paragraph("SecVanta Analysis Report", styles["Title"]),
+        Paragraph(f"<b>Report:</b> {escape(batch['name'])}", styles["Heading2"]),
+        Paragraph(f"<b>Batch ID:</b> {escape(batch['id'])}", styles["BodyText"]),
+        Paragraph(f"<b>Source:</b> {escape(batch['source'])} &nbsp; <b>Submitted:</b> {escape(batch['created_at'])} UTC", styles["BodyText"]),
+        Paragraph(
+            f"<b>Lines:</b> {batch['lines_read']} &nbsp; <b>Ingested:</b> {batch['ingested']} &nbsp; "
+            f"<b>Duplicates:</b> {batch['duplicates']} &nbsp; <b>Ignored:</b> {batch['ignored']} &nbsp; "
+            f"<b>Errors:</b> {len(batch['errors'])} &nbsp; <b>Findings:</b> {batch['alerts_created']}",
+            styles["BodyText"],
+        ),
+        Paragraph(f"<b>Source breakdown:</b> {escape(json.dumps(batch.get('source_counts', {}), ensure_ascii=False))}", styles["BodyText"]),
+        Spacer(1, 10),
+        Paragraph("Original Input", styles["Heading2"]),
+    ]
+    for line in batch.get("line_results", []):
+        source = line.get("source") or "Unclassified"
+        format_name = line.get("format") or "format unavailable"
+        story.append(Paragraph(f"Line {line['line_number']} — {escape(source)} · {escape(format_name)} · {escape(line['status'])}", styles["Heading4"]))
+        story.append(Preformatted(line.get("raw_line", ""), styles["Code"], maxLineLength=100))
+    story.append(Paragraph("Findings and Incidents", styles["Heading2"]))
+    if not batch.get("alerts"):
+        story.append(Paragraph("No new findings were generated for this submission.", styles["BodyText"]))
+    for alert in batch.get("alerts", []):
+        incident_id = alert.get("incident_id") or "No linked incident"
+        story.extend([
+            Paragraph(
+                f"{escape(alert['severity'])} · {escape(alert['alert_type'])} · "
+                f"{escape(alert['timestamp'])} · Incident {escape(str(incident_id))}",
+                styles["Heading3"],
+            ),
+            Paragraph(escape(alert.get("description", "")), styles["BodyText"]),
+            Paragraph(
+                f"<b>Source IP:</b> {escape(alert.get('source_ip', ''))} &nbsp; "
+                f"<b>Confidence:</b> {escape(alert.get('confidence', ''))} &nbsp; "
+                f"<b>MITRE:</b> {escape(alert.get('mitre_id', ''))} {escape(alert.get('mitre_technique', ''))} "
+                f"· {escape(alert.get('tactic', ''))}",
+                styles["BodyText"],
+            ),
+        ])
+        for evidence in alert.get("evidence", []):
+            line_label = f"Line {evidence['line_number']} · " if evidence.get("line_number") else ""
+            story.append(Paragraph(
+                f"Evidence · {escape(line_label)}"
+                f"{escape(str(evidence.get('source') or evidence.get('event_type', '')))} · "
+                f"{escape(str(evidence.get('event_id', '')))} · "
+                f"{escape(str(evidence.get('source_batch_id', '')))} · "
+                f"{escape(str(evidence.get('timestamp', '')))}",
+                styles["BodyText"],
+            ))
+            story.append(Preformatted(evidence.get("raw_log", ""), styles["Code"], maxLineLength=100))
+        story.append(Spacer(1, 6))
+    story.append(Paragraph("Parsing Errors", styles["Heading2"]))
+    if batch.get("errors"):
+        for error in batch["errors"]:
+            story.append(Paragraph(
+                f"Line {error.get('line', '—')} · {escape(error.get('source') or 'Unknown source')}: "
+                f"{escape(error.get('message', ''))}",
+                styles["BodyText"],
+            ))
+    else:
+        story.append(Paragraph("No parsing errors.", styles["BodyText"]))
+    SimpleDocTemplate(output, pagesize=letter, title="SecVanta Analysis Report").build(story)
+    return output.getvalue()
+
+
+@api.get("/analysis/{batch_id}/export/{report_format}")
+def analysis_export(batch_id: str, report_format: Literal["json", "csv", "pdf"]):
+    batch = store.get_analysis_batch(batch_id)
+    if not batch:
+        raise HTTPException(status_code=404, detail="Analysis not found")
+    filename_id = re.sub(r"[^A-Za-z0-9_-]", "", batch_id)[:60] or "analysis"
+    if report_format == "json":
+        content = json.dumps(batch, indent=2, ensure_ascii=False)
+        media_type = "application/json"
+    elif report_format == "csv":
+        content = _analysis_csv(batch)
+        media_type = "text/csv"
+    else:
+        content = _analysis_pdf(batch)
+        media_type = "application/pdf"
+    return Response(
+        content, media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="secvanta-analysis-{filename_id}.{report_format}"'},
+    )
 
 
 @api.get("/logs")
@@ -341,9 +723,10 @@ def alert_analysis(alert_id: int):
 def ingest(body: LogIngest, request: Request):
     if not _check_rate(request.client.host if request.client else "unknown"):
         raise HTTPException(status_code=429, detail="Rate limit exceeded")
-    log = store.add_log(str(body.source_ip), body.event_type, body.username, body.status, body.raw_log)
-    alerts_created = _ingest_alerts()
-    return {"id": log["id"], "alerts_created": len(alerts_created)}
+    event = body.model_dump()
+    event["source_ip"] = str(body.source_ip)
+    batch = _process_analysis_events([event], "generic", "Generic ingestion", 1, [], 0, deduplicate=False)
+    return {"id": batch["events"][0]["id"], "alerts_created": batch["alerts_created"], "batch_id": batch["id"]}
 
 
 @api.post("/ingest/ssh")
@@ -353,11 +736,7 @@ async def ingest_ssh(request: Request):
     source = await _read_log_payload(request)
     if not isinstance(source, str) or not source.strip():
         raise HTTPException(status_code=400, detail="Provide pasted SSH log text or upload auth.log/secure")
-    events, errors, ignored, lines_read = parse_auth_log_text(source)
-    ingested, duplicates = _persist_parsed_events(events, "ssh")
-    alerts_created = _ingest_alerts() if ingested else []
-    return {"lines_read": lines_read, "ingested": ingested, "duplicates": duplicates,
-            "ignored": ignored, "errors": errors, "alerts_created": len(alerts_created)}
+    return await run_in_threadpool(_process_ingestion, source, "ssh")
 
 
 @api.post("/ingest/apache")
@@ -367,11 +746,7 @@ async def ingest_apache(request: Request):
     source = await _read_log_payload(request)
     if not isinstance(source, str) or not source.strip():
         raise HTTPException(status_code=400, detail="Provide pasted Apache access-log text or upload a file")
-    events, errors, ignored, lines_read = parse_apache_access_log_text(source)
-    ingested, duplicates = _persist_parsed_events(events, "apache")
-    alerts_created = _ingest_alerts() if ingested else []
-    return {"lines_read": lines_read, "ingested": ingested, "duplicates": duplicates,
-            "ignored": ignored, "errors": errors, "alerts_created": len(alerts_created)}
+    return await run_in_threadpool(_process_ingestion, source, "apache")
 
 
 @api.post("/simulate")
@@ -379,10 +754,37 @@ def simulate(body: SimulationRequest):
     scenario = SIM_MAP.get(body.type)
     if not scenario:
         raise HTTPException(status_code=400, detail=f"Unknown attack type: {body.type}")
-    scenario()
-    alerts_created = run_all_force(body.type)
-    correlate_alerts(alerts_created)
-    return {"type": body.type, "alerts_created": len(alerts_created)}
+    attack_alert_types = {
+        "brute_force": {"brute_force"},
+        "port_scan": {"port_scan"},
+        "malware": {"malware_ioc"},
+        "sql_injection": {"sql_injection"},
+        "xss": {"xss_attempt"},
+        "privilege_escalation": {"privilege_escalation"},
+        "lateral_movement": {"lateral_movement"},
+        "data_exfiltration": {"data_exfiltration"},
+    }
+    requested_types = (
+        set().union(*attack_alert_types.values())
+        if body.type == "mixed" else attack_alert_types[body.type]
+    )
+    with store.atomic():
+        latest = store.get_logs(limit=1)
+        last_log_id = latest[0]["id"] if latest else 0
+        scenario()
+        logs = store.get_logs_after(last_log_id)
+        batch_id = store.create_analysis_batch("simulation", f"{body.type} simulation", len(logs), 0, 0, 0, [])
+        for log in logs:
+            store.link_analysis_event(batch_id, log["id"], True)
+        store.finish_analysis_batch(batch_id, len(logs), 0)
+        correlated = _detect_batch(batch_id, {log["timestamp"] for log in logs})
+        batch = store.get_analysis_batch(batch_id)
+    _enrich_incidents(correlated.values())
+    simulated_ips = {log["source_ip"] for log in logs}
+    alerts_created = [alert for alert in batch["alerts"]
+                      if alert["alert_type"] in requested_types
+                      and simulated_ips.intersection(alert.get("affected_ips", []))]
+    return {"type": body.type, "alerts_created": len(alerts_created), "batch_id": batch_id}
 
 
 @api.get("/intel/all")
@@ -418,25 +820,30 @@ def demo_ingest(request: Request):
     ]
     apache_stamp = now.strftime("%d/%b/%Y:%H:%M:%S +0000")
     apache_lines = [
-        f'203.0.113.90 - - [{apache_stamp}] "GET /search?q=1%20UNION%20SELECT%20password HTTP/1.1" 403 84 "-" "SentinelAI-Demo/1.0"',
-        f'203.0.113.91 - - [{apache_stamp}] "GET /comment?q=%3Cscript%3Ealert(1)%3C/script%3E HTTP/1.1" 403 84 "-" "SentinelAI-Demo/1.0"',
-        f'203.0.113.92 - - [{apache_stamp}] "GET /%2e%2e/%2e%2e/etc/passwd HTTP/1.1" 404 84 "-" "SentinelAI-Demo/1.0"',
-        f'203.0.113.93 - - [{apache_stamp}] "TRACE / HTTP/1.1" 405 84 "-" "SentinelAI-Demo/1.0"',
+        f'203.0.113.90 - - [{apache_stamp}] "GET /search?q=1%20UNION%20SELECT%20password HTTP/1.1" 403 84 "-" "SecVanta-Demo/1.0"',
+        f'203.0.113.91 - - [{apache_stamp}] "GET /comment?q=%3Cscript%3Ealert(1)%3C/script%3E HTTP/1.1" 403 84 "-" "SecVanta-Demo/1.0"',
+        f'203.0.113.92 - - [{apache_stamp}] "GET /%2e%2e/%2e%2e/etc/passwd HTTP/1.1" 404 84 "-" "SecVanta-Demo/1.0"',
+        f'203.0.113.93 - - [{apache_stamp}] "TRACE / HTTP/1.1" 405 84 "-" "SecVanta-Demo/1.0"',
     ] + [
-        f'203.0.113.94 - - [{apache_stamp}] "GET /demo-missing-{index} HTTP/1.1" 404 84 "-" "SentinelAI-Demo/1.0"'
+        f'203.0.113.94 - - [{apache_stamp}] "GET /demo-missing-{index} HTTP/1.1" 404 84 "-" "SecVanta-Demo/1.0"'
         for index in range(12)
     ]
     before = {item["id"] for item in store.get_incidents(limit=1000)}
     ssh_events, ssh_errors, ssh_ignored, ssh_count = parse_auth_log_text("\n".join(ssh_lines))
     apache_events, apache_errors, apache_ignored, apache_count = parse_apache_access_log_text("\n".join(apache_lines))
-    ssh_inserted, ssh_duplicates = _persist_parsed_events(ssh_events, "ssh")
-    apache_inserted, apache_duplicates = _persist_parsed_events(apache_events, "apache")
-    alerts_created = _ingest_alerts() if ssh_inserted or apache_inserted else []
+    batch = _process_analysis_events(
+        ssh_events + apache_events, "demo", "Demo ingestion", ssh_count + apache_count,
+        ssh_errors + apache_errors, ssh_ignored + apache_ignored,
+    )
+    ssh_inserted = sum(event["batch_inserted"] for event in batch["events"] if event["event_type"] == "ssh_login")
+    apache_inserted = sum(event["batch_inserted"] for event in batch["events"] if event["event_type"] == "apache_access")
+    ssh_duplicates = len(ssh_events) - ssh_inserted
+    apache_duplicates = len(apache_events) - apache_inserted
     after = {item["id"] for item in store.get_incidents(limit=1000)}
     return {
         "ssh": {"lines_read": ssh_count, "ingested": ssh_inserted, "duplicates": ssh_duplicates, "errors": ssh_errors, "ignored": ssh_ignored},
         "apache": {"lines_read": apache_count, "ingested": apache_inserted, "duplicates": apache_duplicates, "errors": apache_errors, "ignored": apache_ignored},
-        "alerts_created": len(alerts_created), "incidents_created": len(after - before),
+        "alerts_created": batch["alerts_created"], "incidents_created": len(after - before), "batch_id": batch["id"],
     }
 
 
@@ -493,7 +900,7 @@ def report(report_format: Literal["json", "csv", "pdf"], incident_id: str | None
     filename_id = re.sub(r"[^A-Za-z0-9_-]", "", incident_id or "all")[:60] or "all"
     if report_format == "json":
         content = json.dumps({"generated_at": store.now_ts(), "incidents": data}, indent=2, ensure_ascii=False)
-        return Response(content, media_type="application/json", headers={"Content-Disposition": f'attachment; filename="sentinel-{filename_id}.json"'})
+        return Response(content, media_type="application/json", headers={"Content-Disposition": f'attachment; filename="secvanta-{filename_id}.json"'})
     if report_format == "csv":
         output = io.StringIO()
         fields = ["id", "title", "status", "severity", "risk_score", "first_seen", "last_seen", "entities", "alerts", "threat_intel", "mitre", "analyses"]
@@ -507,13 +914,13 @@ def report(report_format: Literal["json", "csv", "pdf"], incident_id: str | None
                     value = "'" + value
                 row[key] = value
             writer.writerow(row)
-        return Response(output.getvalue(), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="sentinel-{filename_id}.csv"'})
+        return Response(output.getvalue(), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="secvanta-{filename_id}.csv"'})
     output = io.BytesIO()
     styles = getSampleStyleSheet()
     story = []
     for item in data:
         story.extend([
-            Paragraph("SentinelAI Incident Report", styles["Title"]),
+            Paragraph("SecVanta Incident Report", styles["Title"]),
             Paragraph(f"<b>Incident:</b> {escape(item['id'])} — {escape(item['title'])}", styles["BodyText"]),
             Paragraph(f"<b>Status:</b> {escape(item['status'])} &nbsp; <b>Severity:</b> {escape(item['severity'])} &nbsp; <b>Deterministic risk:</b> {item['risk_score']}/100", styles["BodyText"]),
             Paragraph(f"<b>Time:</b> {escape(item['first_seen'])} to {escape(item['last_seen'])}", styles["BodyText"]),
@@ -533,8 +940,8 @@ def report(report_format: Literal["json", "csv", "pdf"], incident_id: str | None
                 story.append(Preformatted(escape(evidence.get("raw_log", json.dumps(evidence, ensure_ascii=False))), styles["Code"], maxLineLength=100))
             story.append(Spacer(1, 6))
         story.append(Spacer(1, 18))
-    SimpleDocTemplate(output, pagesize=letter, title="SentinelAI Incident Report").build(story)
-    return Response(output.getvalue(), media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="sentinel-{filename_id}.pdf"'})
+    SimpleDocTemplate(output, pagesize=letter, title="SecVanta Incident Report").build(story)
+    return Response(output.getvalue(), media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="secvanta-{filename_id}.pdf"'})
 
 
 app.include_router(api)

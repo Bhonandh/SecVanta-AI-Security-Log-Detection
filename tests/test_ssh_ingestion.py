@@ -1,9 +1,12 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
+import threading
 
 import pytest
 
+import app as app_module
 from database import store
+from collectors import collector
 from collectors.collector import parse_auth_log, parse_auth_log_text
 
 
@@ -46,6 +49,25 @@ def test_parser_normalizes_ssh_success_failure_and_invalid_user():
     assert events[0]["raw_log"] in text
 
 
+def test_syslog_year_rollover_and_configured_timezone(monkeypatch):
+    monkeypatch.setenv("SENTINEL_LOG_TIMEZONE", "America/Los_Angeles")
+    local_now = datetime.now(collector.ZoneInfo("America/Los_Angeles"))
+    future = local_now + timedelta(days=3)
+    yearless = future.strftime("%b %d %H:%M:%S")
+    candidate = datetime.strptime(
+        f"{local_now.year} {yearless}", "%Y %b %d %H:%M:%S"
+    ).replace(tzinfo=collector.ZoneInfo("America/Los_Angeles"))
+    if candidate > local_now:
+        candidate = candidate.replace(year=candidate.year - 1)
+
+    assert collector._normalize_syslog_timestamp(yearless) == candidate.astimezone(
+        timezone.utc
+    ).strftime("%Y-%m-%d %H:%M:%S")
+    assert collector._normalize_syslog_timestamp("2026-01-01 12:00:00") == (
+        "2026-01-01 20:00:00"
+    )
+
+
 def test_existing_auth_log_file_parser_persists_normalized_events(isolated_store, tmp_path):
     line = f"{_syslog_time()} node01 sshd[301]: Accepted password for admin from 192.0.2.30 port 22 ssh2"
     source = tmp_path / "auth.log"
@@ -57,6 +79,23 @@ def test_existing_auth_log_file_parser_persists_normalized_events(isolated_store
     assert parsed[0]["hostname"] == "node01"
     assert parsed[0]["username"] == "admin"
     assert parsed[0]["raw_log"] == line
+
+
+def test_ssh_ingestion_runs_processing_in_threadpool(client, monkeypatch):
+    thread_names = []
+    process_ingestion = app_module._process_ingestion
+
+    def record_worker(*args):
+        thread_names.append(threading.current_thread().name)
+        return process_ingestion(*args)
+
+    monkeypatch.setattr(app_module, "_process_ingestion", record_worker)
+    line = f"{_syslog_time()} node01 sshd[302]: Accepted password for admin from 192.0.2.31 port 22 ssh2"
+
+    response = client.post("/api/ingest/ssh", content=line)
+
+    assert response.status_code == 200
+    assert thread_names == ["AnyIO worker thread"]
 
 
 def test_uploaded_secure_file_is_stored_and_runs_detection(client):
@@ -74,7 +113,7 @@ def test_uploaded_secure_file_is_stored_and_runs_detection(client):
     result = response.json()
     assert result == {
         "lines_read": 5, "ingested": 5, "duplicates": 0,
-        "ignored": 0, "errors": [], "alerts_created": 1,
+        "ignored": 0, "errors": [], "alerts_created": 1, "batch_id": result["batch_id"],
     }
     logs = store.get_logs(limit=5)
     assert all(log["hostname"] == "gateway" for log in logs)
