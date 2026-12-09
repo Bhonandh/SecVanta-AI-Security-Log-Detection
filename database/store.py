@@ -89,6 +89,10 @@ CREATE TABLE IF NOT EXISTS live_session (
     singleton INTEGER PRIMARY KEY CHECK (singleton=1),
     batch_id TEXT REFERENCES analysis_batches(id) ON DELETE SET NULL
 );
+CREATE TABLE IF NOT EXISTS live_configuration (
+    singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+    files_json TEXT NOT NULL DEFAULT '[]', running INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS live_offsets (
     path TEXT PRIMARY KEY, inode INTEGER NOT NULL, device INTEGER NOT NULL,
     offset INTEGER NOT NULL, line_number INTEGER NOT NULL,
@@ -528,6 +532,58 @@ def get_live_offset(path):
         return dict(row) if row else None
 
 
+def get_live_configuration():
+    with _db() as conn:
+        row = conn.execute('SELECT files_json,running FROM live_configuration WHERE singleton=1').fetchone()
+        return {'files': _json(row['files_json'], []), 'running': bool(row['running'])} if row else {
+            'files': [], 'running': False,
+        }
+
+
+def save_live_configuration(files, running):
+    with _db() as conn:
+        conn.execute('''INSERT INTO live_configuration(singleton,files_json,running) VALUES(1,?,?)
+                        ON CONFLICT(singleton) DO UPDATE SET files_json=excluded.files_json,
+                        running=excluded.running''', (json.dumps(files), int(running)))
+
+
+def get_live_summary():
+    with _db() as conn:
+        row = conn.execute('''SELECT b.*,
+                            (SELECT COUNT(*) FROM analysis_alerts a WHERE a.batch_id=b.id) AS alerts_created,
+                            (SELECT MAX(l.timestamp) FROM analysis_events e JOIN logs l ON l.id=e.log_id
+                             WHERE e.batch_id=b.id) AS last_event_time
+                            FROM live_session s JOIN analysis_batches b ON b.id=s.batch_id
+                            WHERE s.singleton=1''').fetchone()
+        events = conn.execute('''SELECT COUNT(*) FILTER (WHERE kind='rotation') rotations,
+                              COUNT(*) FILTER (WHERE kind='truncation') truncations,
+                              COALESCE(MAX(possible_gap),0) possible_gap FROM live_ingestion_events''').fetchone()
+        return {
+            'batch_id': row['id'] if row else None,
+            'lines_processed': row['lines_read'] if row else 0,
+            'parse_errors': len(_json(row['errors_json'], [])) if row else 0,
+            'alerts_created': row['alerts_created'] if row else 0,
+            'last_event_time': row['last_event_time'] if row else None,
+            'rotations_detected': events['rotations'],
+            'truncations_detected': events['truncations'],
+            'possible_gap': bool(events['possible_gap']),
+        }
+
+
+def get_live_feed(since=0, limit=100):
+    with _db() as conn:
+        rows = conn.execute('''SELECT a.*,ia.incident_id FROM live_session s
+                            JOIN analysis_alerts ba ON ba.batch_id=s.batch_id
+                            JOIN alerts a ON a.id=ba.alert_id
+                            LEFT JOIN incident_alerts ia ON ia.alert_id=a.id
+                            WHERE s.singleton=1 AND a.id>? ORDER BY a.id LIMIT ?''',
+                            (since, limit)).fetchall()
+        alerts = [_alert_dict(row) for row in rows]
+    return [{'id': alert['id'], 'alert': alert,
+             'incident': get_incident(alert['incident_id'], include_details=False) if alert['incident_id'] else None}
+            for alert in alerts]
+
+
 def live_batch():
     with _db() as conn:
         row = conn.execute('SELECT batch_id FROM live_session WHERE singleton=1').fetchone()
@@ -577,9 +633,14 @@ def add_live_ingestion_event(path, kind, detail, lines_drained=0, possible_gap=F
                      (path, kind, detail, lines_drained, int(possible_gap), now_ts()))
 
 
-def get_live_ingestion_events():
+def get_live_ingestion_events(limit=None):
     with _db() as conn:
-        return [dict(row) for row in conn.execute('SELECT * FROM live_ingestion_events ORDER BY id')]
+        if limit is None:
+            rows = conn.execute('SELECT * FROM live_ingestion_events ORDER BY id').fetchall()
+        else:
+            rows = conn.execute('SELECT * FROM live_ingestion_events ORDER BY id DESC LIMIT ?', (limit,)).fetchall()
+            rows.reverse()
+        return [dict(row) for row in rows]
 
 
 def save_live_checkpoint(path, inode, device, offset, file_line_number, batch_id, start_line, count,

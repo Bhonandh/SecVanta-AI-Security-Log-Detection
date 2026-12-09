@@ -42,6 +42,7 @@ from intelligence.intel import check_ip
 from collectors.collector import SIM_MAP, parse_auth_log_text, parse_apache_access_log_text
 from collectors.structured import parse_structured_log_text
 from collectors.mixed import parse_mixed_log_text, StructuredFormats
+from live.service import LiveManager
 
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 MAX_UPLOAD_REQUEST_BYTES = MAX_UPLOAD_BYTES + 64 * 1024
@@ -261,6 +262,17 @@ class BatchRename(BaseModel):
         return value.strip()
 
 
+class LiveFile(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str = Field(min_length=1, max_length=1024)
+    source: Literal["ssh", "apache", "auto"]
+
+
+class LiveConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    files: list[LiveFile] = Field(max_length=32)
+
+
 _ANALYSIS_PARSERS = {
     "ssh": parse_auth_log_text,
     "apache": parse_apache_access_log_text,
@@ -448,7 +460,13 @@ def _process_ingestion(source, parser_type):
 async def lifespan(_app):
     store.get_stats()
     correlate_alerts(store.get_alerts(resolved=False, limit=1000))
-    yield
+    manager = LiveManager()
+    _app.state.live = manager
+    await manager.restore()
+    try:
+        yield
+    finally:
+        await manager.stop(persist=False)
 
 
 app = FastAPI(title="SecVanta", version="3.0.0", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
@@ -531,6 +549,46 @@ def dashboard_event_counts():
 def analysis_history(limit: int = Query(default=100, ge=1, le=500),
                      offset: int = Query(default=0, ge=0)):
     return store.list_analysis_batches(limit=limit, offset=offset)
+
+
+@api.put("/live/config")
+async def live_config(body: LiveConfig, request: Request):
+    try:
+        await request.app.state.live.configure([item.model_dump() for item in body.files])
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"files": [item.model_dump() for item in body.files]}
+
+
+@api.post("/live/start")
+async def live_start(request: Request):
+    try:
+        await request.app.state.live.start()
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return await request.app.state.live.status()
+
+
+@api.post("/live/stop")
+async def live_stop(request: Request):
+    await request.app.state.live.stop()
+    return await request.app.state.live.status()
+
+
+@api.get("/live/status")
+async def live_status(request: Request):
+    try:
+        return await request.app.state.live.status()
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@api.get("/live/feed")
+def live_feed(since: int = Query(default=0, ge=0)):
+    items = store.get_live_feed(since)
+    return {"items": items, "next_id": items[-1]["id"] if items else since}
 
 
 @api.post("/analysis", status_code=201)
