@@ -32,7 +32,7 @@ def validate_path(root, filename):
     return os.path.join(root, filename)
 
 
-def _open_file(root, filename, *, append=False):
+def _open_file(root, filename, *, append=False, create=True):
     flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
     directory = os.open(root, flags | os.O_DIRECTORY)
     try:
@@ -41,7 +41,7 @@ def _open_file(root, filename, *, append=False):
             next_directory = os.open(part, flags | os.O_DIRECTORY, dir_fd=directory)
             os.close(directory)
             directory = next_directory
-        file_flags = ((os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_CLOEXEC | os.O_NOFOLLOW)
+        file_flags = ((os.O_WRONLY | (os.O_CREAT if create else 0) | os.O_APPEND | os.O_CLOEXEC | os.O_NOFOLLOW)
                       if append else flags | os.O_NONBLOCK)
         fd = os.open(parts[-1], file_flags, 0o640, dir_fd=directory)
     except OSError as exc:

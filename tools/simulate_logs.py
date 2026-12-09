@@ -1,20 +1,24 @@
 """Append synthetic SSH and Apache records inside the live log directory."""
 import argparse
+from contextlib import contextmanager
+import ctypes
 from datetime import datetime, timezone
 import ipaddress
 import math
 import os
 from pathlib import Path
 import random
+import shutil
 import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from live.tailer import _open_file, validate_path
+from config import settings
 
 
-SCENARIOS = ("normal", "ssh_bruteforce", "web_scan", "sqli_probe", "password_spray")
+SCENARIOS = ("normal", "ssh_bruteforce", "web_scan", "sqli_probe", "password_spray", "rotation_demo")
 
 
 def make_line(scenario, index, rng, now):
@@ -40,6 +44,98 @@ def make_line(scenario, index, rng, now):
     return f'{ip} - - [{apache_stamp}] "GET {path} HTTP/1.1" {status} 123 "-" "SecVanta-Simulator/1.0"'
 
 
+@contextmanager
+def parent_directory(root, filename):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+    directory = os.open(root, flags)
+    try:
+        parts = filename.split("/")
+        for part in parts[:-1]:
+            next_directory = os.open(part, flags, dir_fd=directory)
+            os.close(directory)
+            directory = next_directory
+        yield directory, parts[-1]
+    finally:
+        os.close(directory)
+
+
+def rename_without_overwrite(directory, source, destination):
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename = getattr(libc, "renameat2", None)
+    if rename is None:
+        raise OSError("Rotation demo requires renameat2 with RENAME_NOREPLACE")
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(directory, os.fsencode(source), directory, os.fsencode(destination), 1) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), destination)
+
+
+def append_lines(root, filename, lines):
+    validate_path(root, filename)
+    stream, _ = _open_file(root, filename, append=True)
+    with stream:
+        for line in lines:
+            stream.write(line + "\n")
+
+
+def rotation_step(root, filename, step, seed):
+    validate_path(root, filename)
+    count = settings.ssh_brute_force_threshold
+    if count < 1:
+        raise ValueError("SSH brute-force threshold must be positive for the rotation demo")
+    before = count // 2
+    rng = random.Random(seed)
+    if step == 1:
+        normal = [make_line("normal", index * 2, rng, datetime.now(timezone.utc)) for index in range(3)]
+        rng = random.Random(seed)
+        attacks = [make_line("ssh_bruteforce", index, rng, datetime.now(timezone.utc))
+                   for index in range(before)]
+        append_lines(root, filename, normal + attacks)
+    elif step == 2:
+        validate_path(root, filename + ".1")
+        with parent_directory(root, filename) as (directory, name):
+            rename_without_overwrite(directory, name, name + ".1")
+        append_lines(root, filename, [])
+    elif step == 3:
+        for _ in range(before):
+            rng.randrange(40000, 60000)
+        attacks = [make_line("ssh_bruteforce", index, rng, datetime.now(timezone.utc))
+                   for index in range(before, count)]
+        append_lines(root, filename, attacks)
+    elif step == 4:
+        validate_path(root, filename + ".2")
+        stream, info = _open_file(root, filename, append=True, create=False)
+        with stream, parent_directory(root, filename) as (directory, name):
+            rename_without_overwrite(directory, name, name + ".2")
+            for index in (1, 2):
+                stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                stream.write(f"{stamp} demo-marker-{index} sshd[{9000 + index}]: "
+                             f"Accepted publickey for marker{index} from 192.0.2.{200 + index} port 22 ssh2\n")
+            stream.flush()
+            rotated = os.stat(name + ".2", dir_fd=directory, follow_symlinks=False)
+            if (rotated.st_dev, rotated.st_ino) != (info.st_dev, info.st_ino):
+                raise OSError("Rotated file changed before deletion")
+            os.unlink(name + ".2", dir_fd=directory)
+        append_lines(root, filename, [make_line("normal", 200, rng, datetime.now(timezone.utc))])
+    elif step == 5:
+        validate_path(root, filename + ".copy")
+        source, info = _open_file(root, filename)
+        with source, parent_directory(root, filename) as (directory, name):
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW
+            fd = os.open(name + ".copy", flags, 0o640, dir_fd=directory)
+            with os.fdopen(fd, "wb") as backup:
+                shutil.copyfileobj(source, backup)
+            output, current = _open_file(root, filename, append=True, create=False)
+            with output:
+                if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+                    raise OSError("Log file changed before truncation")
+                os.ftruncate(output.fileno(), 0)
+                output.write(make_line("normal", 202, rng, datetime.now(timezone.utc)) + "\n")
+    else:
+        raise ValueError("Invalid rotation step")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--file", default="simulated.log", help="Relative filename inside SECVANTA_LIVE_LOG_DIR")
@@ -47,13 +143,28 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--rate", type=float, default=1.0, help="Lines per second")
     parser.add_argument("--count", type=int, default=0, help="Number of lines (0 runs until interrupted)")
+    parser.add_argument("--rotation-step", type=int, choices=range(1, 6), help="Run one rotation demo stage")
+    parser.add_argument("--pause", type=float, default=2.0, help="Seconds between rotation demo stages")
     args = parser.parse_args(argv)
-    if not math.isfinite(args.rate) or args.rate <= 0 or args.count < 0:
-        parser.error("--rate must be positive and --count must be non-negative")
+    if not math.isfinite(args.rate) or args.rate <= 0 or args.count < 0 or not math.isfinite(args.pause) or args.pause < 0:
+        parser.error("--rate must be positive; --count and --pause must be non-negative")
+    if args.rotation_step and args.scenario != "rotation_demo":
+        parser.error("--rotation-step requires --scenario rotation_demo")
     root = os.getenv("SECVANTA_LIVE_LOG_DIR")
     if not root or not os.path.isdir(root):
         parser.error("SECVANTA_LIVE_LOG_DIR must name an existing directory")
     root = os.path.realpath(root)
+    if args.scenario == "rotation_demo":
+        try:
+            stages = [args.rotation_step] if args.rotation_step else range(1, 6)
+            for step in stages:
+                rotation_step(root, args.file, step, args.seed)
+                print(f"Rotation demo stage {step} complete", flush=True)
+                if not args.rotation_step and step < 5:
+                    time.sleep(args.pause)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        return
     try:
         validate_path(root, args.file)
         stream, _ = _open_file(root, args.file, append=True)
