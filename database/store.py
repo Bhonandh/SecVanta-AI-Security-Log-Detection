@@ -18,6 +18,7 @@ _init_lock = RLock()
 _initialized_paths = set()
 _transaction = ContextVar('store_transaction', default=None)
 _analysis_window = ContextVar('analysis_window', default=None)
+_analysis_new_events = ContextVar('analysis_new_events', default=None)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -84,6 +85,25 @@ CREATE TABLE IF NOT EXISTS analysis_alerts (
     alert_id INTEGER NOT NULL REFERENCES alerts(id),
     PRIMARY KEY (batch_id, alert_id)
 );
+CREATE TABLE IF NOT EXISTS live_session (
+    singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+    batch_id TEXT REFERENCES analysis_batches(id) ON DELETE SET NULL
+);
+CREATE TABLE IF NOT EXISTS live_offsets (
+    path TEXT PRIMARY KEY, inode INTEGER NOT NULL, device INTEGER NOT NULL,
+    offset INTEGER NOT NULL, line_number INTEGER NOT NULL,
+    head_size INTEGER NOT NULL DEFAULT 0, head_hash TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS live_ingestion_events (
+    id INTEGER PRIMARY KEY, path TEXT NOT NULL, kind TEXT NOT NULL,
+    detail TEXT NOT NULL, lines_drained INTEGER NOT NULL DEFAULT 0,
+    possible_gap INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS live_lines (
+    batch_id TEXT NOT NULL REFERENCES analysis_batches(id) ON DELETE CASCADE,
+    line_number INTEGER NOT NULL, path TEXT NOT NULL, file_line_number INTEGER NOT NULL,
+    PRIMARY KEY (batch_id, line_number)
+);
 CREATE TABLE IF NOT EXISTS incident_notes (
     id INTEGER PRIMARY KEY, incident_id TEXT NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
     author TEXT NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL
@@ -131,6 +151,11 @@ def _initialize(conn, db_path):
         if db_path in _initialized_paths:
             return
         conn.executescript(_SCHEMA)
+        live_columns = {row['name'] for row in conn.execute('PRAGMA table_info(live_offsets)')}
+        if 'head_size' not in live_columns:
+            conn.execute('ALTER TABLE live_offsets ADD COLUMN head_size INTEGER NOT NULL DEFAULT 0')
+        if 'head_hash' not in live_columns:
+            conn.execute("ALTER TABLE live_offsets ADD COLUMN head_hash TEXT NOT NULL DEFAULT ''")
         incident_columns = {row['name'] for row in conn.execute('PRAGMA table_info(incidents)')}
         if 'severity_override' not in incident_columns:
             conn.execute('ALTER TABLE incidents ADD COLUMN severity_override INTEGER NOT NULL DEFAULT 0')
@@ -260,11 +285,13 @@ def atomic():
 
 
 @contextmanager
-def analysis_window(batch_id, timestamp):
+def analysis_window(batch_id, timestamp, new_event_ids=None):
     token = _analysis_window.set((batch_id, timestamp))
+    new_token = _analysis_new_events.set(new_event_ids)
     try:
         yield
     finally:
+        _analysis_new_events.reset(new_token)
         _analysis_window.reset(token)
 
 
@@ -279,6 +306,9 @@ def is_new_batch_evidence(evidence):
     ids = [item['event_id'] for item in evidence if item.get('event_id') is not None]
     if not ids:
         return False
+    new_events = _analysis_new_events.get()
+    if new_events is not None:
+        return any(event_id in new_events for event_id in ids)
     with _db() as conn:
         for start in range(0, len(ids), 500):
             chunk = ids[start:start + 500]
@@ -369,13 +399,15 @@ def get_event_line_metadata(log_ids):
             chunk = log_ids[start:start + 500]
             placeholders = ','.join('?' for _ in chunk)
             rows = conn.execute(
-                f"""SELECT l.id,ae.line_number,ae.source FROM logs l
+                f"""SELECT l.id,ae.line_number,ae.source,ll.path,ll.file_line_number FROM logs l
                     LEFT JOIN analysis_events ae
                       ON ae.batch_id=l.origin_batch_id AND ae.log_id=l.id
+                    LEFT JOIN live_lines ll ON ll.batch_id=ae.batch_id AND ll.line_number=ae.line_number
                     WHERE l.id IN ({placeholders})""", chunk,
             )
             metadata.update({
-                row['id']: {'line_number': row['line_number'], 'source': row['source']}
+                row['id']: {'line_number': row['line_number'], 'source': row['source'],
+                            'file_path': row['path'], 'file_line_number': row['file_line_number']}
                 for row in rows
             })
     return metadata
@@ -490,6 +522,75 @@ def create_analysis_batch(source, name, lines_read, ingested, duplicates, ignore
     return batch_id
 
 
+def get_live_offset(path):
+    with _db() as conn:
+        row = conn.execute('SELECT * FROM live_offsets WHERE path=?', (path,)).fetchone()
+        return dict(row) if row else None
+
+
+def live_batch():
+    with _db() as conn:
+        row = conn.execute('SELECT batch_id FROM live_session WHERE singleton=1').fetchone()
+        if row and row['batch_id']:
+            batch = conn.execute('SELECT id,lines_read FROM analysis_batches WHERE id=?',
+                                 (row['batch_id'],)).fetchone()
+            if batch:
+                return dict(batch)
+        batch_id = create_analysis_batch('live', 'Live session', 0, 0, 0, 0, [])
+        conn.execute('''INSERT INTO live_session(singleton,batch_id) VALUES(1,?)
+                        ON CONFLICT(singleton) DO UPDATE SET batch_id=excluded.batch_id''', (batch_id,))
+        return {'id': batch_id, 'lines_read': 0}
+
+
+def append_live_batch(batch_id, lines_read, ingested, duplicates, ignored, errors, source_counts):
+    with _db() as conn:
+        row = conn.execute('SELECT errors_json,source_counts_json FROM analysis_batches WHERE id=?',
+                           (batch_id,)).fetchone()
+        if row is None:
+            raise ValueError('Live analysis batch not found')
+        counts = _json(row['source_counts_json'], {})
+        for source, values in source_counts.items():
+            totals = counts.setdefault(source, {})
+            for key, value in values.items():
+                totals[key] = totals.get(key, 0) + value
+        conn.execute('''UPDATE analysis_batches SET lines_read=lines_read+?, ingested=ingested+?,
+                     duplicates=duplicates+?, ignored=ignored+?, errors_json=?, source_counts_json=?
+                     WHERE id=?''', (lines_read, ingested, duplicates, ignored,
+                                     json.dumps(_json(row['errors_json'], []) + errors),
+                                     json.dumps(counts), batch_id))
+
+
+def set_live_offset(path, inode, device, offset, file_line_number, head_size, head_hash):
+    with _db() as conn:
+        conn.execute('''INSERT INTO live_offsets(path,inode,device,offset,line_number,head_size,head_hash)
+                        VALUES(?,?,?,?,?,?,?)
+                        ON CONFLICT(path) DO UPDATE SET inode=excluded.inode,device=excluded.device,
+                        offset=excluded.offset,line_number=excluded.line_number,
+                        head_size=excluded.head_size,head_hash=excluded.head_hash''',
+                     (path, inode, device, offset, file_line_number, head_size, head_hash))
+
+
+def add_live_ingestion_event(path, kind, detail, lines_drained=0, possible_gap=False):
+    with _db() as conn:
+        conn.execute('''INSERT INTO live_ingestion_events
+                        (path,kind,detail,lines_drained,possible_gap,created_at) VALUES(?,?,?,?,?,?)''',
+                     (path, kind, detail, lines_drained, int(possible_gap), now_ts()))
+
+
+def get_live_ingestion_events():
+    with _db() as conn:
+        return [dict(row) for row in conn.execute('SELECT * FROM live_ingestion_events ORDER BY id')]
+
+
+def save_live_checkpoint(path, inode, device, offset, file_line_number, batch_id, start_line, count,
+                         display_path, head_size, head_hash):
+    with _db() as conn:
+        set_live_offset(path, inode, device, offset, file_line_number, head_size, head_hash)
+        conn.executemany('INSERT INTO live_lines(batch_id,line_number,path,file_line_number) VALUES(?,?,?,?)',
+                         ((batch_id, start_line + index + 1, display_path, file_line_number - count + index + 1)
+                          for index in range(count)))
+
+
 def link_analysis_event(batch_id, log_id, inserted, line_number=None, source=''):
     with _db() as conn:
         conn.execute(
@@ -514,10 +615,11 @@ def save_analysis_lines(batch_id, line_results, source_counts):
                 (batch_id, item['line_number'], item.get('source'), item['status'],
                  item.get('raw_line', ''), item.get('log_id'), item.get('error'), item.get('format', '')),
             )
-        conn.execute(
-            'UPDATE analysis_batches SET source_counts_json=? WHERE id=?',
-            (json.dumps(source_counts), batch_id),
-        )
+        if source_counts is not None:
+            conn.execute(
+                'UPDATE analysis_batches SET source_counts_json=? WHERE id=?',
+                (json.dumps(source_counts), batch_id),
+            )
 
 
 def finish_analysis_batch(batch_id, ingested, duplicates):
@@ -536,16 +638,22 @@ def link_analysis_alert(batch_id, alert_id, incident_relation=''):
         )
 
 
-def snapshot_analysis_incidents(batch_id):
+def snapshot_analysis_incidents(batch_id, only_missing=False):
     with _db() as conn:
-        rows = conn.execute("""SELECT ba.alert_id, i.* FROM analysis_alerts ba
+        query = """SELECT ba.alert_id, i.* FROM analysis_alerts ba
             JOIN incident_alerts ia ON ia.alert_id=ba.alert_id
-            JOIN incidents i ON i.id=ia.incident_id WHERE ba.batch_id=?""", (batch_id,)).fetchall()
+            JOIN incidents i ON i.id=ia.incident_id WHERE ba.batch_id=?"""
+        if only_missing:
+            query += ' AND ba.incident_snapshot_json IS NULL'
+        rows = conn.execute(query, (batch_id,)).fetchall()
         for row in rows:
             incident = _incident_dict(row)
             snapshot = {key: incident[key] for key in
                         ('id', 'severity', 'status', 'risk_score', 'summary', 'entities')}
-            conn.execute('UPDATE analysis_alerts SET incident_snapshot_json=? WHERE batch_id=? AND alert_id=?',
+            query = 'UPDATE analysis_alerts SET incident_snapshot_json=? WHERE batch_id=? AND alert_id=?'
+            if only_missing:
+                query += ' AND incident_snapshot_json IS NULL'
+            conn.execute(query,
                          (json.dumps(snapshot), batch_id, row['alert_id']))
 
 
@@ -581,6 +689,14 @@ def get_analysis_batch(batch_id):
                    FROM analysis_lines WHERE batch_id=? ORDER BY line_number""", (batch_id,)
             )
         ]
+        if batch['source'] == 'live':
+            provenance = {
+                item['line_number']: dict(item)
+                for item in conn.execute('SELECT line_number,path,file_line_number FROM live_lines WHERE batch_id=?',
+                                         (batch_id,))
+            }
+            for item in batch['line_results']:
+                item.update(provenance.get(item['line_number'], {}))
         batch['unclassified_lines'] = [
             item for item in batch['line_results'] if item['status'] == 'unclassified'
         ]

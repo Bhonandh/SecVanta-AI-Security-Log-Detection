@@ -341,7 +341,7 @@ def _process_analysis(source, source_type, name):
     )
 
 
-def _detect_batch(batch_id, timestamps):
+def _detect_batch(batch_id, timestamps, new_event_ids=None):
     correlated = {}
     if not timestamps:
         return correlated
@@ -360,29 +360,40 @@ def _detect_batch(batch_id, timestamps):
         nearest = bisect_right(new_times, epoch) - 1
         if nearest < 0 or new_times[nearest] < epoch - window_seconds:
             continue
-        with store.analysis_window(batch_id, timestamp):
+        with store.analysis_window(batch_id, timestamp, new_event_ids):
             for alert in run_all(strict=True):
                 existing_ids = {item["id"] for item in store.get_incidents(limit=1000)}
                 incidents = correlate_alerts([alert])
                 correlated.update({incident["id"]: incident for incident in incidents})
                 relation = "existing" if incidents and incidents[0]["id"] in existing_ids else "new"
                 store.link_analysis_alert(batch_id, alert["id"], relation)
-    store.snapshot_analysis_incidents(batch_id)
+    store.snapshot_analysis_incidents(batch_id, only_missing=new_event_ids is not None)
     return correlated
 
 
 def _process_analysis_events(events, source_type, name, lines_read, errors, ignored, deduplicate=True,
-                             input_text="", line_results=None, source_counts=None):
+                             input_text="", line_results=None, source_counts=None, live_checkpoint=None):
     line_results = line_results or []
     source_counts = source_counts or {}
-    line_by_number = {item["line_number"]: item for item in line_results}
     with _ingest_lock, store.atomic():
-        batch_id = store.create_analysis_batch(
-            source_type, name, lines_read, 0, 0, ignored, errors,
-            input_text=input_text, source_counts=source_counts,
-        )
+        if live_checkpoint is None:
+            batch_id = store.create_analysis_batch(
+                source_type, name, lines_read, 0, 0, ignored, errors,
+                input_text=input_text, source_counts=source_counts,
+            )
+        else:
+            batch = store.live_batch()
+            batch_id, start_line = batch["id"], batch["lines_read"]
+            for item in line_results:
+                item["line_number"] += start_line
+            for event in events:
+                event["_analysis_line_number"] += start_line
+            for error in errors:
+                error["line"] += start_line
+        line_by_number = {item["line_number"]: item for item in line_results}
         ingested = duplicates = 0
         timestamps = set()
+        new_event_ids = set()
         for event in events:
             line_number = event.get("_analysis_line_number")
             source_id = event.get("_analysis_source", source_type)
@@ -408,10 +419,19 @@ def _process_analysis_events(events, source_type, name, lines_read, errors, igno
             duplicates += int(not created)
             if created:
                 timestamps.add(log["timestamp"])
-        store.finish_analysis_batch(batch_id, ingested, duplicates)
-        store.save_analysis_lines(batch_id, line_results, source_counts)
-        correlated = _detect_batch(batch_id, timestamps)
-        batch = store.get_analysis_batch(batch_id)
+                new_event_ids.add(log["id"])
+        if live_checkpoint is None:
+            store.finish_analysis_batch(batch_id, ingested, duplicates)
+            store.save_analysis_lines(batch_id, line_results, source_counts)
+            correlated = _detect_batch(batch_id, timestamps)
+            batch = store.get_analysis_batch(batch_id)
+        else:
+            store.append_live_batch(batch_id, lines_read, ingested, duplicates, ignored, errors, source_counts)
+            store.save_analysis_lines(batch_id, line_results, None)
+            store.save_live_checkpoint(**live_checkpoint, batch_id=batch_id, start_line=start_line, count=lines_read)
+            correlated = _detect_batch(batch_id, timestamps, new_event_ids)
+            batch = {"id": batch_id, "lines_read": lines_read, "ingested": ingested,
+                     "duplicates": duplicates, "errors": errors}
     _enrich_incidents(correlated.values())
     return batch
 

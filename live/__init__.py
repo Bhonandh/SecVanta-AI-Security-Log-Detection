@@ -1,0 +1,1 @@
+"""Continuous log ingestion."""

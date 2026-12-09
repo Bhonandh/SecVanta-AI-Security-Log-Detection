@@ -68,6 +68,9 @@ def _unique_event_records(logs):
                 evidence['line_number'] = provenance['line_number']
             if provenance.get('source'):
                 evidence['source'] = provenance['source']
+            if provenance.get('file_path') is not None:
+                evidence['file_path'] = provenance['file_path']
+                evidence['file_line_number'] = provenance['file_line_number']
             key = (key, log.get('id') or 0)
         unique[key] = evidence
     return [unique[key] for key in sorted(unique)]
@@ -90,7 +93,7 @@ def _alert(alert_type, severity, ip, description, mitre_id, mitre_technique,
     window = window if window is not None else (BF_WINDOW if alert_type == 'brute_force' else 5)
     fingerprint_evidence = [
         {key: value for key, value in item.items()
-         if key not in ('event_id', 'source_batch_id', 'line_number', 'source')}
+         if key not in ('event_id', 'source_batch_id', 'line_number', 'source', 'file_path', 'file_line_number')}
         for item in evidence[:10]
     ]
     fingerprint_data = json.dumps(
