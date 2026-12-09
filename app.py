@@ -10,7 +10,7 @@ from bisect import bisect_right
 from datetime import datetime, timezone
 from typing import Literal
 from contextlib import asynccontextmanager
-from functools import partial, wraps
+from functools import partial
 from urllib.parse import urlparse
 from xml.sax.saxutils import escape
 
@@ -51,14 +51,6 @@ _rate_lock = threading.Lock()
 _ingest_lock = threading.RLock()
 _auth_failures = {}
 _AUTH_LOCKOUT_SECONDS = 60
-
-
-def _serialize_ingestion(fn):
-    @wraps(fn)
-    def wrapped(*args, **kwargs):
-        with _ingest_lock:
-            return fn(*args, **kwargs)
-    return wrapped
 
 
 class UploadBodyLimitMiddleware:
@@ -172,7 +164,11 @@ def _enrich_incidents(incidents):
             for ip in incident.get("entities", {}).get("ips", [])[:10]:
                 intel_results[ip] = check_ip(ip)
             if intel_results:
-                store.update_incident(incident["id"], actor="system", threat_intel=intel_results)
+                with store.atomic():
+                    current = store.get_incident(incident["id"], include_details=False)
+                    if current:
+                        merged = {**current["threat_intel"], **intel_results}
+                        store.update_incident(incident["id"], actor="system", threat_intel=merged)
 
 
 async def _read_log_payload(request: Request, file: UploadFile | None = None, text: str | None = None):
@@ -375,13 +371,12 @@ def _detect_batch(batch_id, timestamps):
     return correlated
 
 
-@_serialize_ingestion
 def _process_analysis_events(events, source_type, name, lines_read, errors, ignored, deduplicate=True,
                              input_text="", line_results=None, source_counts=None):
     line_results = line_results or []
     source_counts = source_counts or {}
     line_by_number = {item["line_number"]: item for item in line_results}
-    with store.atomic():
+    with _ingest_lock, store.atomic():
         batch_id = store.create_analysis_batch(
             source_type, name, lines_read, 0, 0, ignored, errors,
             input_text=input_text, source_counts=source_counts,
@@ -760,7 +755,6 @@ async def ingest_apache(request: Request):
 
 
 @api.post("/simulate")
-@_serialize_ingestion
 def simulate(body: SimulationRequest):
     scenario = SIM_MAP.get(body.type)
     if not scenario:
@@ -779,7 +773,7 @@ def simulate(body: SimulationRequest):
         set().union(*attack_alert_types.values())
         if body.type == "mixed" else attack_alert_types[body.type]
     )
-    with store.atomic():
+    with _ingest_lock, store.atomic():
         latest = store.get_logs(limit=1)
         last_log_id = latest[0]["id"] if latest else 0
         scenario()

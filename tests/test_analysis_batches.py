@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+import asyncio
 import base64
 from datetime import datetime, timezone
 import json
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import threading
 
+import httpx
 import pytest
 import app as app_module
 from database import store
@@ -382,3 +384,176 @@ def test_analysis_waits_for_shared_ingestion_lock(isolated_store, monkeypatch):
             assert not entered.wait(0.2)
         assert future.result(timeout=10)["ingested"] == 5
     assert entered.is_set()
+
+
+def test_manual_and_live_style_batches_serialize_and_correlate(client, monkeypatch):
+    lines = ssh_lines("192.0.2.126", 5).splitlines()
+    manual_detecting = threading.Event()
+    release_manual = threading.Event()
+    live_started = threading.Event()
+    live_entered = threading.Event()
+    original_detect = app_module._detect_batch
+    original_create = store.create_analysis_batch
+
+    def detect(batch_id, timestamps):
+        manual_detecting.set()
+        if not release_manual.wait(10):
+            raise TimeoutError("Manual detection was not released")
+        return original_detect(batch_id, timestamps)
+
+    def create_batch(source, name, *args, **kwargs):
+        if name == "Live-style batch":
+            live_entered.set()
+        return original_create(source, name, *args, **kwargs)
+
+    def live_batch():
+        events, errors, ignored, count, line_results, counts = app_module._parse_single_source(
+            "\n".join(lines[3:]), "ssh"
+        )
+        live_started.set()
+        return app_module._process_analysis_events(
+            events, "ssh", "Live-style batch", count, errors, ignored,
+            line_results=line_results, source_counts=counts,
+        )
+
+    monkeypatch.setattr(app_module, "_detect_batch", detect)
+    monkeypatch.setattr(store, "create_analysis_batch", create_batch)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        manual_future = pool.submit(submit, client, "ssh", "\n".join(lines[:3]))
+        try:
+            assert manual_detecting.wait(10)
+            live_future = pool.submit(live_batch)
+            assert live_started.wait(10)
+            assert not live_entered.wait(0.2)
+        finally:
+            release_manual.set()
+        response = manual_future.result(timeout=10)
+        assert response.status_code == 201
+        manual = response.json()
+        live = live_future.result(timeout=10)
+
+    assert manual["alerts"] == []
+    alerts = [alert for alert in live["alerts"] if alert["alert_type"] == "brute_force"]
+    assert len(alerts) == 1
+    alert = alerts[0]
+    assert alert["incident_id"]
+    assert {item["raw_log"] for item in alert["evidence"]} == set(lines)
+    assert {item["source_batch_id"] for item in alert["evidence"]} == {manual["id"], live["id"]}
+
+
+def test_analysis_windows_are_isolated_between_threads():
+    barrier = threading.Barrier(2)
+
+    def inspect_window(batch_id):
+        assert store.current_analysis_window() is None
+        with store.analysis_window(batch_id, "2024-01-01 00:00:00"):
+            barrier.wait(timeout=10)
+            result = store.current_analysis_window()
+        assert store.current_analysis_window() is None
+        return result
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(inspect_window, ("manual", "live")))
+    assert results == [("manual", "2024-01-01 00:00:00"), ("live", "2024-01-01 00:00:00")]
+
+
+def test_waiting_for_ingestion_lock_does_not_block_event_loop(client, monkeypatch):
+    holding = threading.Event()
+    release = threading.Event()
+    processing = threading.Event()
+    original = app_module._process_analysis
+
+    def hold_lock():
+        with app_module._ingest_lock:
+            holding.set()
+            if not release.wait(10):
+                raise TimeoutError("Ingestion lock was not released")
+
+    def process(*args):
+        processing.set()
+        return original(*args)
+
+    async def exercise():
+        transport = httpx.ASGITransport(app=app_module.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as async_client:
+            task = asyncio.create_task(async_client.post(
+                "/api/analysis?source=ssh", json={"text": ssh_lines("192.0.2.128")}
+            ))
+            try:
+                assert await asyncio.to_thread(processing.wait, 5)
+                response = await asyncio.wait_for(async_client.get("/api/health"), timeout=2)
+                assert response.status_code == 200
+                assert not task.done()
+            finally:
+                release.set()
+            assert (await asyncio.wait_for(task, timeout=10)).status_code == 201
+
+    monkeypatch.setattr(app_module, "_process_analysis", process)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        holder = pool.submit(hold_lock)
+        try:
+            assert holding.wait(5)
+            asyncio.run(exercise())
+        finally:
+            release.set()
+        holder.result(timeout=10)
+
+
+@pytest.mark.parametrize("kind", ["analysis", "simulation"])
+def test_enrichment_runs_without_ingestion_lock(client, monkeypatch, kind):
+    calls = []
+
+    def check_ip(ip):
+        def acquire_lock():
+            acquired = app_module._ingest_lock.acquire(timeout=2)
+            if acquired:
+                app_module._ingest_lock.release()
+            return acquired
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            assert pool.submit(acquire_lock).result(timeout=5), "Enrichment held the ingestion lock"
+        calls.append(ip)
+        return {"source": "test"}
+
+    monkeypatch.setattr(app_module.intel, "VT_KEY", "enabled")
+    monkeypatch.setattr(app_module, "check_ip", check_ip)
+    if kind == "analysis":
+        response = submit(client, "ssh", ssh_lines("192.0.2.127"))
+    else:
+        response = client.post("/api/simulate", json={"type": "xss"})
+    assert response.is_success
+    assert calls
+
+
+def test_concurrent_enrichments_preserve_newer_incident_entities(isolated_store, monkeypatch):
+    incident = store.create_incident({"id": "INC-TEST"})
+    older_started = threading.Event()
+    release_older = threading.Event()
+
+    def check_ip(ip):
+        if ip == "192.0.2.1":
+            older_started.set()
+            if not release_older.wait(10):
+                raise TimeoutError("Older enrichment was not released")
+        return {"source": ip}
+
+    monkeypatch.setattr(app_module.intel, "VT_KEY", "enabled")
+    monkeypatch.setattr(app_module, "check_ip", check_ip)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        older = pool.submit(app_module._enrich_incidents, [
+            {"id": incident["id"], "entities": {"ips": ["192.0.2.1"]}}
+        ])
+        try:
+            assert older_started.wait(5)
+            newer = pool.submit(app_module._enrich_incidents, [
+                {"id": incident["id"], "entities": {"ips": ["192.0.2.2"]}}
+            ])
+            newer.result(timeout=10)
+        finally:
+            release_older.set()
+        older.result(timeout=10)
+
+    assert store.get_incident(incident["id"])["threat_intel"] == {
+        "192.0.2.1": {"source": "192.0.2.1"},
+        "192.0.2.2": {"source": "192.0.2.2"},
+    }
