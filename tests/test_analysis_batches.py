@@ -6,6 +6,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 
 import pytest
 import app as app_module
@@ -364,3 +365,20 @@ def test_concurrent_threshold_submissions_share_context_without_duplicate_alerts
     alerts = [item for batch in batches for item in batch["alerts"] if item["alert_type"] == "brute_force"]
     assert len(alerts) == 1
     assert {item["source_batch_id"] for item in alerts[0]["evidence"]} == {batch["id"] for batch in batches}
+
+
+def test_analysis_waits_for_shared_ingestion_lock(isolated_store, monkeypatch):
+    entered = threading.Event()
+    original = store.create_analysis_batch
+
+    def create_batch(*args, **kwargs):
+        entered.set()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(store, "create_analysis_batch", create_batch)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with app_module._ingest_lock:
+            future = pool.submit(app_module._process_analysis, ssh_lines("192.0.2.125"), "ssh", "test")
+            assert not entered.wait(0.2)
+        assert future.result(timeout=10)["ingested"] == 5
+    assert entered.is_set()

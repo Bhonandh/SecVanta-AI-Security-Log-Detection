@@ -10,7 +10,7 @@ from bisect import bisect_right
 from datetime import datetime, timezone
 from typing import Literal
 from contextlib import asynccontextmanager
-from functools import partial
+from functools import partial, wraps
 from urllib.parse import urlparse
 from xml.sax.saxutils import escape
 
@@ -48,8 +48,17 @@ MAX_UPLOAD_REQUEST_BYTES = MAX_UPLOAD_BYTES + 64 * 1024
 security = HTTPBasic(auto_error=False)
 _rate_hits = {}
 _rate_lock = threading.Lock()
+_ingest_lock = threading.RLock()
 _auth_failures = {}
 _AUTH_LOCKOUT_SECONDS = 60
+
+
+def _serialize_ingestion(fn):
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        with _ingest_lock:
+            return fn(*args, **kwargs)
+    return wrapped
 
 
 class UploadBodyLimitMiddleware:
@@ -366,6 +375,7 @@ def _detect_batch(batch_id, timestamps):
     return correlated
 
 
+@_serialize_ingestion
 def _process_analysis_events(events, source_type, name, lines_read, errors, ignored, deduplicate=True,
                              input_text="", line_results=None, source_counts=None):
     line_results = line_results or []
@@ -750,6 +760,7 @@ async def ingest_apache(request: Request):
 
 
 @api.post("/simulate")
+@_serialize_ingestion
 def simulate(body: SimulationRequest):
     scenario = SIM_MAP.get(body.type)
     if not scenario:
