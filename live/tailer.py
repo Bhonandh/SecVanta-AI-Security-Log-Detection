@@ -32,7 +32,7 @@ def validate_path(root, filename):
     return os.path.join(root, filename)
 
 
-def _open_file(root, filename):
+def _open_file(root, filename, *, append=False):
     flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
     directory = os.open(root, flags | os.O_DIRECTORY)
     try:
@@ -41,7 +41,9 @@ def _open_file(root, filename):
             next_directory = os.open(part, flags | os.O_DIRECTORY, dir_fd=directory)
             os.close(directory)
             directory = next_directory
-        fd = os.open(parts[-1], flags | os.O_NONBLOCK, dir_fd=directory)
+        file_flags = ((os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_CLOEXEC | os.O_NOFOLLOW)
+                      if append else flags | os.O_NONBLOCK)
+        fd = os.open(parts[-1], file_flags, 0o640, dir_fd=directory)
     except OSError as exc:
         if exc.errno in (errno.ELOOP, errno.ENOTDIR):
             raise ValueError("Symlinks and non-directory path components are not allowed") from exc
@@ -52,7 +54,7 @@ def _open_file(root, filename):
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise ValueError("Log file must be a regular file")
-        return os.fdopen(fd, "rb"), info
+        return (os.fdopen(fd, "a", encoding="utf-8") if append else os.fdopen(fd, "rb")), info
     except BaseException:
         os.close(fd)
         raise

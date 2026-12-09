@@ -59,6 +59,19 @@ Rather than treating every suspicious log entry as an isolated event, SecVanta a
 
 ## Key Features
 
+### Live log simulator
+
+Set `SECVANTA_LIVE_LOG_DIR` to an existing directory, then run:
+
+```bash
+python tools/simulate_logs.py --file simulated.log --scenario ssh_bruteforce --rate 5 --count 10 --seed 42
+```
+
+The file name is relative to that directory. Scenarios are `normal`,
+`ssh_bruteforce`, `web_scan`, `sqli_probe`, and `password_spray`; `--rate`
+is lines per second and `--count 0` runs until interrupted. The seed fixes
+random choices, while timestamps always reflect the current time.
+
 ### Security Log Ingestion
 
 * SSH authentication, Apache access, synthetic JSONL sources, and mixed-source log ingestion via file upload, direct paste, or REST API.
