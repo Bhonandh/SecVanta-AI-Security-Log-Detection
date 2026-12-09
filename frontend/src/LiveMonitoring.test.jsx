@@ -86,7 +86,8 @@ it('polls new findings and incidents without interaction', async () => {
   vi.useFakeTimers();
   let calls = 0;
   const alert = { id: 1, incident_id: 'INC-1', alert_type: 'brute_force', severity: 'HIGH',
-    source_ip: '192.0.2.1', timestamp: '2024-01-01', mitre_id: 'T1110', description: 'SSH failures' };
+    source_ip: '192.0.2.1', timestamp: '2024-01-01', mitre_id: 'T1110', description: 'SSH failures',
+    evidence: [{ file_path: 'auth.log.1', file_line_number: 3, raw_log: 'failed login' }] };
   const incident = { id: 'INC-1', title: 'Brute force activity', severity: 'HIGH', risk_score: 60,
     status: 'New', updated_at: '2024-01-01', entities: { ips: ['192.0.2.1'] }, mitre: [['T1110', 'Brute Force', 'Credential Access']] };
   const apiFetch = vi.fn(async path => {
@@ -103,8 +104,33 @@ it('polls new findings and incidents without interaction', async () => {
   expect(within(feed).getByText('brute force')).toBeTruthy();
   expect(within(feed).getByText('Brute force activity')).toBeTruthy();
   expect(within(feed).getByText('MITRE: T1110')).toBeTruthy();
+  expect(within(feed).getByText('File auth.log.1 · Line 3')).toBeTruthy();
   expect(within(feed).getAllByText('HIGH')).toHaveLength(2);
   expect(apiFetch).toHaveBeenCalledWith('/live/feed?since=0');
+});
+
+it('shows one entry per ingestion event and the rotation counters', async () => {
+  const events = [
+    { id: 1, kind: 'rotation', path: 'auth.log', lines_drained: 2, possible_gap: false,
+      detail: 'Rotated file drained', created_at: '2026-01-01' },
+    { id: 2, kind: 'truncation', path: 'auth.log', lines_drained: 0, possible_gap: true,
+      detail: 'File was truncated or rewritten', created_at: '2026-01-02' },
+    { id: 3, kind: 'possible_gap', path: 'auth.log', lines_drained: 0, possible_gap: true,
+      detail: 'Rotated file missing after restart', created_at: '2026-01-03' },
+  ];
+  const apiFetch = vi.fn(async path => ({
+    json: async () => path === '/live/status'
+      ? { ...status, rotations_detected: 1, truncations_detected: 1, possible_gap: true, ingestion_events: events }
+      : { items: [], next_id: 0 },
+  }));
+  render(<LiveMonitoring apiFetch={apiFetch} openIncident={vi.fn()} />);
+  const strip = await screen.findByRole('region', { name: 'Ingestion events' });
+  expect(within(strip).getAllByRole('listitem')).toHaveLength(3);
+  expect(within(strip).getByText(/2 lines drained/)).toBeTruthy();
+  expect(within(strip).getByText('Truncation detected')).toBeTruthy();
+  expect(within(strip).getByText('Possible gap')).toBeTruthy();
+  expect(screen.getByText('Rotations detected').nextSibling.textContent).toBe('1');
+  expect(screen.getByText('Truncations detected').nextSibling.textContent).toBe('1');
 });
 
 it('starts and stops monitoring', async () => {

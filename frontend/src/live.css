@@ -6,3 +6,5 @@
 .live-status b{margin-top:5px;font-size:14px}.live-files{padding:0 18px 14px}.live-files h3{font-size:12px}
 .live-feed-item{border-bottom:1px solid var(--line);padding-bottom:12px}.live-feed-item .finding-row{border:0}
 .live-incident{display:grid;gap:6px;margin:0 0 0 22px}.live-incident .incident-card{width:100%}
+.live-events{padding:10px 35px;color:var(--muted);font-size:11px;line-height:1.9}.live-gap{margin:12px 18px;color:var(--amber);font-size:12px}
+.live-evidence{margin:8px 0 0 22px;color:var(--muted);font-size:11px}.live-evidence pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0a111a;padding:8px;border-radius:6px;font:10px 'DM Mono',monospace}

@@ -69,10 +69,22 @@ export default function LiveMonitoring({ apiFetch, openIncident }) {
           <div><small>Parse errors</small><b>{status.parse_errors}</b></div>
           <div><small>Alerts created</small><b>{status.alerts_created}</b></div>
           <div><small>Lag</small><b>{status.lag_bytes} bytes</b></div>
+          <div><small>Rotations detected</small><b>{status.rotations_detected ?? 0}</b></div>
+          <div><small>Truncations detected</small><b>{status.truncations_detected ?? 0}</b></div>
         </div>
         <div className="live-files"><h3>Watched files</h3>
           {status.files.length ? status.files.map(file => <p key={file.path}><b>{file.path}</b> · {file.source} · {file.missing ? 'Missing' : `Offset ${file.offset}`} · Lag {file.lag_bytes} bytes</p>) : <p className="muted">No files configured. Configure files through the live API.</p>}
         </div>
+      </section>
+      <section className="panel section-panel" aria-label="Ingestion events">
+        <div className="panel-heading"><h2>Ingestion events</h2></div>
+        {status.possible_gap && <p className="live-gap" role="status">Possible gap detected; review ingestion events.</p>}
+        {status.ingestion_events?.length ? <ul className="live-events">{[...status.ingestion_events].reverse().map(event => <li key={event.id}>
+          <b>{event.kind === 'rotation' ? 'Rotation detected' : event.kind === 'truncation' ? 'Truncation detected' : 'Possible gap'}</b>
+          {' · '}{event.path}{event.kind === 'rotation' && ` · ${event.lines_drained} lines drained`}
+          {event.possible_gap && event.kind !== 'possible_gap' && ' · Possible gap'}
+          {' · '}{event.detail} · {event.created_at}
+        </li>)}</ul> : <p className="live-events muted">No ingestion events yet.</p>}
       </section>
       <section className="panel section-panel" aria-label="Live feed">
         <div className="panel-heading"><div><p className="eyebrow">DETECTION ENGINE</p><h2>Live feed</h2></div></div>
@@ -80,6 +92,12 @@ export default function LiveMonitoring({ apiFetch, openIncident }) {
           <FindingRow alert={item.alert} openIncident={openIncident} />
           {item.incident && <div className="live-incident"><IncidentCard incident={item.incident} openIncident={openIncident} />
             <small>MITRE: {item.incident.mitre?.map(entry => entry[0]).join(', ') || 'Unmapped'}</small></div>}
+          {!!item.alert.evidence?.length && <details className="live-evidence"><summary>Evidence</summary>
+            {item.alert.evidence.map((evidence, index) => <div key={index}>
+              <small>{evidence.file_path ? `File ${evidence.file_path} · Line ${evidence.file_line_number}` : 'File unavailable'}</small>
+              <pre>{evidence.raw_log}</pre>
+            </div>)}
+          </details>}
         </article>)}</div> : <div className="empty-state"><p>No live findings or incidents yet.</p></div>}
       </section>
     </>}
