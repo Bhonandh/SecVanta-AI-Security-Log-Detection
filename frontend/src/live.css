@@ -1,0 +1,8 @@
+.mode-switch{display:inline-flex;gap:3px;padding:4px;margin-bottom:20px;background:#101824;border:1px solid var(--line);border-radius:10px}
+.mode-switch button{border:0;border-radius:7px;background:transparent;color:var(--muted);padding:9px 14px;font-size:12px;font-weight:700}
+.mode-switch button[aria-pressed=true]{background:#1b544a;color:#9cf4e2}
+.live-status{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:14px;padding:18px}
+.live-status small,.live-status b{display:block}.live-status small,.live-files p,.live-incident small{color:var(--muted);font-size:11px}
+.live-status b{margin-top:5px;font-size:14px}.live-files{padding:0 18px 14px}.live-files h3{font-size:12px}
+.live-feed-item{border-bottom:1px solid var(--line);padding-bottom:12px}.live-feed-item .finding-row{border:0}
+.live-incident{display:grid;gap:6px;margin:0 0 0 22px}.live-incident .incident-card{width:100%}

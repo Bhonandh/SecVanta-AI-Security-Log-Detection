@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from 'react';
 import './chart.css';
 import KpiDialog from './KpiDialog.jsx';
 import AnalysisWorkspace from './AnalysisWorkspace.jsx';
+import LiveMonitoring from './LiveMonitoring.jsx';
+import { FindingRow, IncidentCard } from './FeedCards.jsx';
 import { logSources } from './logSources.js';
 
 const API = '/api';
@@ -21,6 +23,10 @@ function saveBlob(blob, filename) {
 }
 
 function App() {
+  const [mode, setMode] = useState(() => {
+    try { return localStorage.getItem('secvanta-mode') === 'live' ? 'live' : 'manual'; }
+    catch { return 'manual'; }
+  });
   const [login, setLogin] = useState({ username: '', password: '' });
   const [credentials, setCredentials] = useState(null);
   const [stats, setStats] = useState(null);
@@ -39,6 +45,10 @@ function App() {
   const [notice, setNotice] = useState('');
   const [kpiDialog, setKpiDialog] = useState(null);
   const closeKpiDialog = useCallback(() => setKpiDialog(null), []);
+
+  useEffect(() => {
+    try { localStorage.setItem('secvanta-mode', mode); } catch { /* Storage may be unavailable. */ }
+  }, [mode]);
 
   const apiFetch = useCallback(async (path, options = {}, auth = credentials) => {
     const headers = new Headers(options.headers || {});
@@ -188,6 +198,11 @@ function App() {
       <div className="sidebar-bottom"><span className="status-dot"/> API connected <button onClick={() => { setCredentials(null); setEventCounts(null); }}>Sign out</button></div>
     </aside>
     <main className="main-content">
+      <div className="mode-switch" role="group" aria-label="Monitoring mode">
+        <button type="button" aria-pressed={mode === 'manual'} onClick={() => setMode('manual')}>Manual Analysis</button>
+        <button type="button" aria-pressed={mode === 'live'} onClick={() => setMode('live')}>Live Monitoring</button>
+      </div>
+      <div hidden={mode !== 'manual'}>
       <header className="topbar"><div><p className="eyebrow">DEFENSIVE MONITORING</p><h1>Security overview</h1></div><div className="top-actions"><button className="button secondary" onClick={loadDemo}>Load demo data</button><button className="button" onClick={() => refresh()}>↻ Refresh</button></div></header>
       {error && <div className="error-box banner">{error}<button onClick={() => setError('')}>×</button></div>}
       {notice && <div className="notice-box">{notice}<button onClick={() => setNotice('')}>×</button></div>}
@@ -215,12 +230,14 @@ function App() {
       </section>
 
       <section id="findings" className="panel section-panel"><div className="panel-heading"><div><p className="eyebrow">DETECTION ENGINE</p><h2>Active findings</h2></div><select aria-label="Filter by severity" value={severityFilter} onChange={e => setSeverityFilter(e.target.value)}><option value="">All severities</option>{severities.map(value => <option key={value}>{value}</option>)}</select></div>
-        {alerts.length ? <div className="finding-list">{alerts.slice(0, 100).map(alert => <button className="finding-row" key={alert.id} onClick={() => alert.incident_id && openIncident(alert.incident_id)}><span className={`severity-mark ${alert.severity.toLowerCase()}`}/><div className="finding-main"><b>{alert.alert_type.replaceAll('_', ' ')}</b><span>{alert.description}</span><small>{alert.source_ip} · {alert.timestamp} · {alert.mitre_id || 'Unmapped'}</small></div><span className={`severity-text ${alert.severity.toLowerCase()}`}>{alert.severity}</span></button>)}</div> : <Empty text="No active findings for this filter." />}
+        {alerts.length ? <div className="finding-list">{alerts.slice(0, 100).map(alert => <FindingRow key={alert.id} alert={alert} openIncident={openIncident} />)}</div> : <Empty text="No active findings for this filter." />}
       </section>
 
       <section id="incidents" className="panel section-panel"><div className="panel-heading"><div><p className="eyebrow">CORRELATED CASES</p><h2>Incident investigations</h2></div><div className="filters"><select aria-label="Filter incidents" value={statusFilter} onChange={e => setStatusFilter(e.target.value)}><option value="">All statuses</option>{statuses.map(value => <option key={value}>{value}</option>)}</select><div className="report-buttons">{['json', 'csv', 'pdf'].map(format => <button className="button tiny secondary" key={format} onClick={() => downloadAll(format)}>{format.toUpperCase()}</button>)}</div></div></div>
-        {incidents.length ? <div className="incident-grid">{incidents.map(incident => <button className="incident-card" key={incident.id} onClick={() => openIncident(incident.id)}><div className="incident-card-top"><span className={`severity-text ${incident.severity.toLowerCase()}`}>{incident.severity}</span><span className="risk-score">RISK {incident.risk_score}</span></div><b>{incident.title}</b><span>{incident.id} · {incident.status}</span><small>{incident.entities?.ips?.join(', ') || 'No IP entity'} · Updated {incident.updated_at}</small><div className="risk-track"><i style={{ width: `${incident.risk_score}%` }}/></div></button>)}</div> : <Empty text="No correlated incidents yet. Detections will create incidents automatically." />}
+        {incidents.length ? <div className="incident-grid">{incidents.map(incident => <IncidentCard key={incident.id} incident={incident} openIncident={openIncident} />)}</div> : <Empty text="No correlated incidents yet. Detections will create incidents automatically." />}
       </section>
+      </div>
+      {mode === 'live' && <><LiveMonitoring apiFetch={apiFetch} openIncident={openIncident} />{error && <div className="error-box banner" role="alert">{error}<button onClick={() => setError('')}>×</button></div>}</>}
       {detail && <IncidentDrawer incident={detail} analysis={analysis} onClose={() => { setDetail(null); setAnalysis(null); }} onStatus={changeIncidentStatus} onSeverity={severity => updateIncident({ severity })} onNote={submitNote} onAnalyze={runAnalysis} onReport={downloadReport} />}
       {kpiDialog && <KpiDialog key={typeof kpiDialog === 'string' ? kpiDialog : kpiDialog.id} kind={typeof kpiDialog === 'string' ? kpiDialog : 'events'} source={typeof kpiDialog === 'string' ? undefined : kpiDialog} apiFetch={apiFetch} onClose={closeKpiDialog} />}
       <footer>SecVanta · local defensive analysis · risk scores are deterministic and separate from AI output</footer>
