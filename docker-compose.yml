@@ -5,6 +5,7 @@ services:
       - "8000:8000"
     environment:
       SENTINEL_SQLITE_FILE: /app/data/sentinel.db
+      SECVANTA_LIVE_LOG_DIR: /app/live-logs
       SENTINEL_USERNAME: ${SENTINEL_USERNAME:-admin}
       SENTINEL_PASSWORD: ${SENTINEL_PASSWORD:?Set SENTINEL_PASSWORD in .env}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
@@ -14,6 +15,7 @@ services:
       ABUSEIPDB_API_KEY: ${ABUSEIPDB_API_KEY:-}
     volumes:
       - sentinel-data:/app/data
+      - sentinel-live-logs:/app/live-logs
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
       interval: 20s
@@ -23,3 +25,4 @@ services:
 
 volumes:
   sentinel-data:
+  sentinel-live-logs:

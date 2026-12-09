@@ -59,18 +59,75 @@ Rather than treating every suspicious log entry as an isolated event, SecVanta a
 
 ## Key Features
 
-### Live log simulator
+### Live monitoring
 
-Set `SECVANTA_LIVE_LOG_DIR` to an existing directory, then run:
+Set `SECVANTA_LIVE_LOG_DIR` in `.env` to an existing directory readable by the
+application, then restart the app. Files must be relative to that directory;
+traversal and symlinks are rejected. Configure files through the authenticated
+API (replace `admin` with the configured username; curl prompts for the password):
 
 ```bash
+mkdir -p logs
+curl --user admin -X PUT http://127.0.0.1:8000/api/live/config \
+  -H 'Content-Type: application/json' \
+  -d '{"files":[{"path":"simulated.log","source":"auto"}]}'
+curl --user admin -X POST http://127.0.0.1:8000/api/live/start
+```
+
+Sources are `ssh`, `apache`, or `auto`. The dashboard's **Live Monitoring**
+view polls for status, findings and incidents; it can also start and stop a
+configured monitor. Configuration persists in SQLite. Monitoring that was
+running at shutdown resumes on startup; explicit stop remains stopped.
+The API also exposes `GET /api/live/status`, `GET /api/live/feed?since=0`,
+and `POST /api/live/stop`. The feed uses an alert cursor (`next_id`); status
+includes the latest 50 ingestion events. Run one application worker: the
+ingestion lock and tailer are process-local.
+
+To generate logs locally, export the same directory and run:
+
+```bash
+export SECVANTA_LIVE_LOG_DIR="$PWD/logs"
 python tools/simulate_logs.py --file simulated.log --scenario ssh_bruteforce --rate 5 --count 10 --seed 42
 ```
 
-The file name is relative to that directory. Scenarios are `normal`,
-`ssh_bruteforce`, `web_scan`, `sqli_probe`, and `password_spray`; `--rate`
-is lines per second and `--count 0` runs until interrupted. The seed fixes
-random choices, while timestamps always reflect the current time.
+Scenarios are `normal`, `ssh_bruteforce`, `web_scan`, `sqli_probe`, and
+`password_spray`. `--rate` is lines per second; `--count 0` runs until
+interrupted. The seed fixes random choices, while timestamps use the current
+time. `normal` is intended to produce no alerts.
+
+The staged rotation demo uses `--scenario rotation_demo --seed 42 --pause 2`;
+add `--rotation-step 1` through `5` to run a single stage. Poll between
+stages when stepping manually, and complete stages 1–3 within the configured
+SSH detection window. It creates `.1` and `.copy` files and refuses to
+overwrite them. It requires Linux `renameat2` support.
+
+Docker Compose mounts a persistent `sentinel-live-logs` volume at
+`/app/live-logs`; `.env`'s local directory setting is not used inside that
+container. Configure `simulated.log` as above and generate inside the volume:
+
+```bash
+docker compose exec sentinelai python tools/simulate_logs.py \
+  --file simulated.log --scenario ssh_bruteforce --rate 5 --count 10 --seed 42
+```
+
+#### Reliability and rotation
+
+Offsets, device/inode identities and completed lines are checkpointed in the
+same SQLite transaction as detection. While running, the tailer keeps the old
+file open and drains renamed or unlinked files to EOF before switching. On
+startup it searches the allowlisted directory for the stored device/inode and
+resumes there if retained. If the old inode is missing, it starts the current
+file at zero and reports `possible_gap`.
+
+Copytruncate is best effort: a smaller size or changed head hash causes a
+re-read from zero and a `possible_gap` event. An incomplete line left in a
+rotated file is also reported as a possible gap. Ambiguous changes are
+re-read where detectable and existing deduplication remains in effect.
+Truncation followed by regrowth to identical head bytes between polls is
+undetectable; unread data from an unlinked file cannot be recovered after
+restart. Use create-based rotation with retained old files, and use a durable
+forwarder if guaranteed delivery is required. The monitor reports oversized
+unterminated lines as errors rather than silently discarding them.
 
 ### Security Log Ingestion
 
