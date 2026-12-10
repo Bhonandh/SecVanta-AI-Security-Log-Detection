@@ -42,7 +42,8 @@ CREATE TABLE IF NOT EXISTS alerts (
     affected_users_json TEXT NOT NULL DEFAULT '[]', affected_paths_json TEXT NOT NULL DEFAULT '[]',
     affected_hosts_json TEXT NOT NULL DEFAULT '[]', affected_domains_json TEXT NOT NULL DEFAULT '[]',
     confidence TEXT NOT NULL DEFAULT 'MEDIUM', remediation_json TEXT NOT NULL DEFAULT '[]',
-    fingerprint TEXT NOT NULL DEFAULT ''
+    fingerprint TEXT NOT NULL DEFAULT '',
+    detection_source TEXT NOT NULL DEFAULT 'rule' CHECK (detection_source IN ('rule','ml'))
 );
 CREATE INDEX IF NOT EXISTS ix_alerts_active ON alerts(resolved, severity, timestamp);
 CREATE INDEX IF NOT EXISTS ix_alerts_time ON alerts(timestamp);
@@ -143,7 +144,7 @@ CREATE TABLE IF NOT EXISTS ml_entities (
 );
 CREATE TABLE IF NOT EXISTS ml_baseline_buckets (
     source TEXT NOT NULL, source_ip TEXT NOT NULL, bucket_start INTEGER NOT NULL,
-    features_json TEXT NOT NULL, synthetic INTEGER NOT NULL DEFAULT 0,
+    features_json TEXT NOT NULL, synthetic INTEGER NOT NULL DEFAULT 0, paths_json TEXT,
     PRIMARY KEY (source, source_ip, bucket_start),
     FOREIGN KEY (source, source_ip) REFERENCES ml_entities(source, source_ip) ON DELETE CASCADE
 );
@@ -156,6 +157,10 @@ CREATE INDEX IF NOT EXISTS ix_ml_pending_time ON ml_pending_events(timestamp);
 CREATE TABLE IF NOT EXISTS ml_rule_windows (
     source_ip TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL,
     PRIMARY KEY (source_ip, start, end)
+);
+CREATE TABLE IF NOT EXISTS ml_live_jobs (
+    id INTEGER PRIMARY KEY, batch_id TEXT NOT NULL,
+    events_json TEXT NOT NULL, windows_json TEXT NOT NULL, path TEXT NOT NULL
 );
 """
 
@@ -195,7 +200,12 @@ def _initialize(conn, db_path):
             conn.execute("ALTER TABLE alerts ADD COLUMN affected_domains_json TEXT NOT NULL DEFAULT '[]'")
         if 'event_timestamp' not in alert_columns:
             conn.execute('ALTER TABLE alerts ADD COLUMN event_timestamp TEXT')
+        if 'detection_source' not in alert_columns:
+            conn.execute("ALTER TABLE alerts ADD COLUMN detection_source TEXT NOT NULL DEFAULT 'rule' CHECK (detection_source IN ('rule','ml'))")
         conn.execute('CREATE INDEX IF NOT EXISTS ix_alerts_event_time ON alerts(event_timestamp)')
+        ml_columns = {row['name'] for row in conn.execute('PRAGMA table_info(ml_baseline_buckets)')}
+        if 'paths_json' not in ml_columns:
+            conn.execute('ALTER TABLE ml_baseline_buckets ADD COLUMN paths_json TEXT')
         log_columns = {row['name'] for row in conn.execute('PRAGMA table_info(logs)')}
         if 'structured_data_json' not in log_columns:
             conn.execute("ALTER TABLE logs ADD COLUMN structured_data_json TEXT NOT NULL DEFAULT ''")
@@ -585,19 +595,27 @@ def get_live_series():
 def add_alert(alert_type, severity, source_ip, description, mitre_id, mitre_technique,
               tactic='', evidence=None, affected_ips=None, affected_users=None,
               affected_paths=None, confidence='MEDIUM', remediation=None, fingerprint='', event_timestamp=None,
-              affected_hosts=None, affected_domains=None):
+              affected_hosts=None, affected_domains=None, detection_source='rule'):
+    if detection_source not in ('rule', 'ml'):
+        raise ValueError('Unknown detection source')
+    if detection_source == 'ml' and (
+        alert_type != 'ml_anomaly' or severity not in ('LOW', 'MEDIUM')
+        or mitre_id or mitre_technique or tactic
+    ):
+        raise ValueError('ML alerts must be unmapped and no higher than MEDIUM')
     values = (now_ts(), alert_type, severity, source_ip, description, mitre_id,
               mitre_technique, tactic, 0, json.dumps(evidence or []),
               json.dumps(affected_ips or []), json.dumps(affected_users or []),
               json.dumps(affected_paths or []), json.dumps(affected_hosts or []),
-              json.dumps(affected_domains or []), confidence, json.dumps(remediation or []), fingerprint, event_timestamp)
+              json.dumps(affected_domains or []), confidence, json.dumps(remediation or []), fingerprint, event_timestamp,
+              detection_source)
     with _db() as conn:
         try:
             cursor = conn.execute("""INSERT INTO alerts
                 (timestamp,alert_type,severity,source_ip,description,mitre_id,mitre_technique,tactic,resolved,
                  evidence_json,affected_ips_json,affected_users_json,affected_paths_json,affected_hosts_json,affected_domains_json,
-                 confidence,remediation_json,fingerprint,event_timestamp)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", values)
+                 confidence,remediation_json,fingerprint,event_timestamp,detection_source)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", values)
             row = conn.execute('SELECT * FROM alerts WHERE id=?', (cursor.lastrowid,)).fetchone()
         except sqlite3.IntegrityError:
             if not fingerprint:
@@ -625,6 +643,46 @@ def get_alert(alert_id):
     with _db() as conn:
         row = conn.execute('SELECT a.*, ia.incident_id FROM alerts a LEFT JOIN incident_alerts ia ON ia.alert_id=a.id WHERE a.id=?', (alert_id,)).fetchone()
         return _alert_dict(row) if row else None
+
+
+def ml_alert_exists_near(source_ip, timestamp, minutes):
+    epoch = _timestamp_epoch(timestamp)
+    start = datetime.fromtimestamp(epoch - minutes * 60, timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+    end = datetime.fromtimestamp(epoch + minutes * 60, timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+    with _db() as conn:
+        return conn.execute(
+            """SELECT 1 FROM alerts WHERE detection_source='ml' AND source_ip=?
+               AND event_timestamp>=? AND event_timestamp<=? LIMIT 1""", (source_ip, start, end)
+        ).fetchone() is not None
+
+
+def enqueue_live_ml(batch_id, events, windows, path):
+    with _db() as conn:
+        conn.execute(
+            "INSERT INTO ml_live_jobs(batch_id,events_json,windows_json,path) VALUES(?,?,?,?)",
+            (batch_id, json.dumps(events), json.dumps(windows), path),
+        )
+
+
+def next_live_ml_job():
+    with _db() as conn:
+        row = conn.execute("SELECT * FROM ml_live_jobs ORDER BY id LIMIT 1").fetchone()
+        if not row:
+            return None
+        job = dict(row)
+        job['events'] = json.loads(job.pop('events_json'))
+        job['windows'] = json.loads(job.pop('windows_json'))
+        return job
+
+
+def finish_live_ml_job(job_id):
+    with _db() as conn:
+        conn.execute("DELETE FROM ml_live_jobs WHERE id=?", (job_id,))
+
+
+def has_pending_ml_events():
+    with _db() as conn:
+        return conn.execute("SELECT 1 FROM ml_pending_events LIMIT 1").fetchone() is not None
 
 
 def create_analysis_batch(source, name, lines_read, ingested, duplicates, ignored, errors,

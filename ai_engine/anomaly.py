@@ -1,8 +1,9 @@
 """Standalone event-time anomaly detection for SSH and Apache events.
 
 Call ``process`` outside the ingestion lock, with each event supplied only once.
-Rule windows must be supplied before their buckets close. Events arriving after
-their bucket has closed are rejected rather than silently changing the baseline.
+By default, rule windows must arrive before their buckets close, and late
+events are rejected. Live callers can instead retract rule-tainted baselines
+and explicitly record late events without scoring them.
 Feature explanations compare each bucket with the entity's historical medians;
 they are not IsolationForest feature attributions. The score combines a robust
 deviation with the forest decision, when available: 6 or higher is anomalous,
@@ -15,10 +16,12 @@ import json
 import re
 from datetime import datetime, timezone
 from statistics import median
+from threading import RLock
 
 from database import store
 
 _SOURCES = {"ssh_login", "apache_access"}
+_process_lock = RLock()
 _APACHE_BYTES = re.compile(r'^\S+\s+\S+\s+\S+\s+\[[^\]]+\]\s+"[^"]*"\s+\d{3}\s+(\d+|-)(?:\s|$)')
 _FEATURES = (
     "event_count", "failed_ratio", "distinct_users", "distinct_paths",
@@ -231,12 +234,19 @@ class AnomalyCore:
         score = max(robust_score, 6 + forest_score) if forest_outlier else robust_score
         return score, score >= 6, _explanations(features, baselines, deviations), forest_score
 
-    def process(self, events=(), *, rule_windows=()):
+    def process(self, events=(), *, rule_windows=(), skip_late=False,
+                retract_rules=False, on_staged=None, on_closed=None):
         """Ingest normalized events and return results for newly closed buckets.
 
         ``rule_windows`` contains dicts with source_ip, start and end timestamps;
-        windows are half-open. Supply them before the affected buckets close.
+        windows are half-open. By default late input is rejected. Live callers
+        can explicitly skip late events and retract late rule-tainted baselines.
+        Staging and closed-bucket callbacks run in their respective transactions.
         """
+        with _process_lock:
+            return self._process(events, rule_windows, skip_late, retract_rules, on_staged, on_closed)
+
+    def _process(self, events, rule_windows, skip_late, retract_rules, on_staged, on_closed):
         now = _epoch(self.clock())
         normalized = []
         for event in events:
@@ -260,11 +270,19 @@ class AnomalyCore:
                 conn.execute("INSERT OR IGNORE INTO ml_state(singleton) VALUES(1)")
                 state = conn.execute("SELECT watermark FROM ml_state WHERE singleton=1").fetchone()
                 old_watermark = state["watermark"]
+                late = []
                 if old_watermark is not None:
-                    if any(bucket + 60 < old_watermark for _, _, _, bucket, _ in normalized):
+                    late = [item for item in normalized if item[3] + 60 < old_watermark]
+                    if late and not skip_late:
                         raise ValueError("event arrived after its bucket closed")
-                    if any(start + 60 - start % 60 < old_watermark for _, start, _ in windows):
+                    if late:
+                        normalized = [item for item in normalized if item[3] + 60 >= old_watermark]
+                    late_windows = [window for window in windows
+                                    if window[1] + 60 - window[1] % 60 < old_watermark]
+                    if late_windows and not retract_rules:
                         raise ValueError("rule window arrived after an affected bucket closed")
+                    for ip, start, end in late_windows:
+                        self._retract_rule_window(conn, ip, start, end)
                 conn.executemany(
                     "INSERT INTO ml_pending_events(source,source_ip,timestamp,bucket_start,event_json) VALUES(?,?,?,?,?)",
                     normalized,
@@ -280,6 +298,8 @@ class AnomalyCore:
                     if old_watermark is not None or candidate is not None else None
                 conn.execute("UPDATE ml_state SET watermark=?,future_events=future_events+? WHERE singleton=1",
                              (watermark, future_count))
+                if on_staged:
+                    on_staged(len(late))
                 if watermark is None:
                     return []
                 buckets = conn.execute(
@@ -287,40 +307,89 @@ class AnomalyCore:
                        WHERE bucket_start+60<? GROUP BY source,source_ip,bucket_start
                        ORDER BY bucket_start,source,source_ip""", (watermark,)
                 ).fetchall()
-                results = [self._close_bucket(conn, bucket) for bucket in buckets]
-                conn.execute("DELETE FROM ml_rule_windows WHERE end<=?", (watermark - 60,))
-                return results
+        results = [self._close_bucket(bucket, on_closed) for bucket in buckets]
+        with store._db() as conn:
+            conn.execute("DELETE FROM ml_rule_windows WHERE end<=?", (watermark - 60,))
+        return results
 
-    def _close_bucket(self, conn, bucket):
-        source, ip, start = bucket["source"], bucket["source_ip"], bucket["bucket_start"]
-        rows = conn.execute(
-            """SELECT event_json FROM ml_pending_events
-               WHERE source=? AND source_ip=? AND bucket_start=? ORDER BY timestamp,id""",
-            (source, ip, start),
-        ).fetchall()
-        events = [json.loads(row["event_json"]) for row in rows]
-        entity = conn.execute(
-            "SELECT paths_json FROM ml_entities WHERE source=? AND source_ip=?", (source, ip)
-        ).fetchone()
-        known_paths = json.loads(entity["paths_json"]) if entity else []
-        features = extract_features(events, known_paths)
+    def _retract_rule_window(self, conn, ip, start, end):
+        sources = [row["source"] for row in conn.execute(
+            """SELECT DISTINCT source FROM ml_baseline_buckets
+               WHERE source_ip=? AND bucket_start<? AND bucket_start+60>?""", (ip, end, start)
+        )]
         conn.execute(
             """DELETE FROM ml_baseline_buckets
-               WHERE source=? AND source_ip=? AND bucket_start=? AND synthetic=1""",
-            (source, ip, start),
+               WHERE source_ip=? AND bucket_start<? AND bucket_start+60>?""", (ip, end, start)
         )
-        history = [json.loads(row["features_json"]) for row in conn.execute(
-            """SELECT features_json FROM ml_baseline_buckets WHERE source=? AND source_ip=?
-               AND bucket_start<? ORDER BY bucket_start""", (source, ip, start)
-        )]
-        poisoned = conn.execute(
-            "SELECT 1 FROM ml_rule_windows WHERE source_ip=? AND start<? AND end>? LIMIT 1",
-            (ip, start + 60, start),
-        ).fetchone() is not None
+        for source in sources:
+            paths = []
+            for row in conn.execute(
+                """SELECT bucket_start,features_json,paths_json,synthetic FROM ml_baseline_buckets
+                   WHERE source=? AND source_ip=? ORDER BY bucket_start""", (source, ip)
+            ):
+                known = json.loads(row["paths_json"]) if row["paths_json"] else (
+                    ["/health"] if row["synthetic"] and source == "apache_access" else []
+                )
+                if source == "apache_access":
+                    features = json.loads(row["features_json"])
+                    if row["synthetic"]:
+                        features["new_path"] = 0
+                    elif row["paths_json"] is None:
+                        features["new_path"] = None
+                    else:
+                        features["new_path"] = int(bool(set(known).difference(paths)))
+                    conn.execute(
+                        """UPDATE ml_baseline_buckets SET features_json=?
+                           WHERE source=? AND source_ip=? AND bucket_start=?""",
+                        (json.dumps(features, sort_keys=True), source, ip, row["bucket_start"]),
+                    )
+                for path in known:
+                    if path in paths:
+                        paths.remove(path)
+                    paths.append(path)
+                paths = paths[-self.max_paths:]
+            conn.execute(
+                "UPDATE ml_entities SET paths_json=? WHERE source=? AND source_ip=?",
+                (json.dumps(paths), source, ip),
+            )
+
+    def _close_bucket(self, bucket, on_closed):
+        source, ip, start = bucket["source"], bucket["source_ip"], bucket["bucket_start"]
+        with store._db() as conn:
+            rows = conn.execute(
+                """SELECT event_json FROM ml_pending_events
+                   WHERE source=? AND source_ip=? AND bucket_start=? ORDER BY timestamp,id""",
+                (source, ip, start),
+            ).fetchall()
+            events = [json.loads(row["event_json"]) for row in rows]
+            entity = conn.execute(
+                "SELECT paths_json FROM ml_entities WHERE source=? AND source_ip=?", (source, ip)
+            ).fetchone()
+            known_paths = json.loads(entity["paths_json"]) if entity else []
+            history = [json.loads(row["features_json"]) for row in conn.execute(
+                """SELECT features_json FROM ml_baseline_buckets WHERE source=? AND source_ip=?
+                   AND bucket_start<? ORDER BY bucket_start""", (source, ip, start)
+            )]
+            poisoned = conn.execute(
+                "SELECT 1 FROM ml_rule_windows WHERE source_ip=? AND start<? AND end>? LIMIT 1",
+                (ip, start + 60, start),
+            ).fetchone() is not None
+        features = extract_features(events, known_paths)
         ready = len(history) >= self.min_baseline
         score, anomalous, explanations, model_score = (
             self._score(history, features) if ready else (None, False, [], None)
         )
+        result = {
+            "source": source, "source_ip": ip, "bucket_start": _iso(start),
+            "bucket_end": _iso(start + 60), "usernames": sorted({
+                event["username"] for event in events if _present(event.get("username"))
+            }),
+            "features": features, "baseline_buckets": len(history), "warm": ready,
+            "score": score, "model_score": model_score,
+            "anomalous": anomalous, "top_features": explanations,
+            "excluded_by_rule": poisoned,
+        }
+        paths = []
         if not poisoned and not anomalous:
             path_times = {}
             for event in events:
@@ -331,7 +400,22 @@ class AnomalyCore:
                 if path in known_paths:
                     known_paths.remove(path)
                 known_paths.append(path)
+                paths.append(path)
             known_paths = known_paths[-self.max_paths:]
+            paths = paths[-self.max_paths:]
+        with store.atomic():
+            with store._db() as conn:
+                self._save_bucket(conn, source, ip, start, known_paths, paths, features, poisoned, anomalous)
+                if on_closed:
+                    on_closed(result)
+        return result
+
+    def _save_bucket(self, conn, source, ip, start, known_paths, paths, features, poisoned, anomalous):
+        conn.execute(
+            """DELETE FROM ml_baseline_buckets
+               WHERE source=? AND source_ip=? AND bucket_start=? AND synthetic=1""",
+            (source, ip, start),
+        )
         conn.execute(
             """INSERT INTO ml_entities(source,source_ip,last_bucket,paths_json) VALUES(?,?,?,?)
                ON CONFLICT(source,source_ip) DO UPDATE SET last_bucket=excluded.last_bucket,
@@ -340,8 +424,9 @@ class AnomalyCore:
         )
         if not poisoned and not anomalous:
             conn.execute(
-                "INSERT INTO ml_baseline_buckets(source,source_ip,bucket_start,features_json) VALUES(?,?,?,?)",
-                (source, ip, start, json.dumps(features, sort_keys=True)),
+                """INSERT INTO ml_baseline_buckets
+                   (source,source_ip,bucket_start,features_json,paths_json) VALUES(?,?,?,?,?)""",
+                (source, ip, start, json.dumps(features, sort_keys=True), json.dumps(paths)),
             )
             conn.execute(
                 """DELETE FROM ml_baseline_buckets WHERE source=? AND source_ip=? AND bucket_start NOT IN
@@ -357,16 +442,6 @@ class AnomalyCore:
             "DELETE FROM ml_pending_events WHERE source=? AND source_ip=? AND bucket_start=?",
             (source, ip, start),
         )
-        return {
-            "source": source, "source_ip": ip, "bucket_start": _iso(start),
-            "bucket_end": _iso(start + 60), "usernames": sorted({
-                event["username"] for event in events if _present(event.get("username"))
-            }),
-            "features": features, "baseline_buckets": len(history), "warm": ready,
-            "score": score, "model_score": model_score,
-            "anomalous": anomalous, "top_features": explanations,
-            "excluded_by_rule": poisoned,
-        }
 
     def seed_baseline(self, source_ip, *, source="apache_access", buckets=None):
         """Add deterministic synthetic normal buckets for a demo entity."""
@@ -376,7 +451,7 @@ class AnomalyCore:
         if not isinstance(count, int) or isinstance(count, bool) or count < 1 or count > self.max_history:
             raise ValueError("synthetic bucket count must fit the history cap")
         end = int(_epoch(self.clock()) // 60) * 60
-        with store.atomic():
+        with _process_lock, store.atomic():
             with store._db() as conn:
                 existing = conn.execute(
                     "SELECT paths_json,last_bucket FROM ml_entities WHERE source=? AND source_ip=?",
@@ -408,8 +483,9 @@ class AnomalyCore:
                     features = extract_features([event], ["/health"])
                     conn.execute(
                         """INSERT OR IGNORE INTO ml_baseline_buckets
-                           (source,source_ip,bucket_start,features_json,synthetic) VALUES(?,?,?,?,1)""",
-                        (source, source_ip, start, json.dumps(features, sort_keys=True)),
+                           (source,source_ip,bucket_start,features_json,synthetic,paths_json) VALUES(?,?,?,?,1,?)""",
+                        (source, source_ip, start, json.dumps(features, sort_keys=True),
+                         json.dumps(["/health"] if source == "apache_access" else [])),
                     )
                 conn.execute(
                     """DELETE FROM ml_baseline_buckets WHERE source=? AND source_ip=? AND bucket_start NOT IN

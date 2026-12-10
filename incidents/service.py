@@ -7,6 +7,7 @@ from database import store
 SEVERITY_BASE = {"CRITICAL": 80, "HIGH": 60, "MEDIUM": 40, "LOW": 20}
 CORRELATION_MINUTES = settings.incident_correlation_window
 ACTIVE_STATUSES = {"New", "Open", "Investigating"}
+ML_RULE_OVERLAP_BONUS = 10
 
 
 def _timestamp(value):
@@ -43,12 +44,24 @@ def _tokens(entities):
             if kind != "alert_types" for value in values}
 
 
-def _risk(alerts, entities):
+def _risk(alerts, entities, window_minutes=CORRELATION_MINUTES):
     maximum_severity = max((SEVERITY_BASE.get(a.get("severity", "LOW"), 20) for a in alerts), default=20)
     type_bonus = min(15, max(0, len({a.get("alert_type") for a in alerts}) - 1) * 5)
     tactic_bonus = min(10, max(0, len({a.get("tactic") for a in alerts if a.get("tactic")}) - 1) * 3)
     multi_ip_bonus = 5 if len(entities["ips"]) > 1 else 0
-    score = min(100, maximum_severity + type_bonus + tactic_bonus + multi_ip_bonus)
+    ml_alerts = [alert for alert in alerts if alert.get("detection_source", "rule") == "ml"]
+    rule_alerts = [alert for alert in alerts if alert.get("detection_source", "rule") == "rule"]
+    overlap = any(
+        abs(_timestamp(ml.get("event_timestamp") or ml.get("timestamp")) -
+            _timestamp(rule.get("event_timestamp") or rule.get("timestamp"))) <= window_minutes * 60
+        and any(
+            set(_entities([ml])[kind]) & set(_entities([rule])[kind])
+            for kind in ("ips", "users")
+        )
+        for ml in ml_alerts for rule in rule_alerts
+    )
+    ml_bonus = ML_RULE_OVERLAP_BONUS if overlap else 0
+    score = min(100, maximum_severity + type_bonus + tactic_bonus + multi_ip_bonus + ml_bonus)
     factors = {
         "severity_base": maximum_severity,
         "distinct_detection_bonus": type_bonus,
@@ -56,6 +69,12 @@ def _risk(alerts, entities):
         "multiple_source_ips_bonus": multi_ip_bonus,
         "formula": "min(100, max severity base + detection bonus + tactic diversity bonus + multi-IP bonus)",
     }
+    if ml_alerts:
+        factors["ml_rule_overlap_bonus"] = ml_bonus
+        factors["formula"] = (
+            "min(100, max severity base + detection bonus + tactic diversity bonus + "
+            "multi-IP bonus + ML/rule overlap bonus)"
+        )
     return score, factors
 
 
@@ -95,7 +114,7 @@ def correlate_alerts(alerts, window_minutes=CORRELATION_MINUTES):
         all_alerts = [store.get_alert(alert_id) for alert_id in sorted(linked_ids)]
         all_alerts = [item for item in all_alerts if item]
         merged_entities = _entities(all_alerts)
-        score, factors = _risk(all_alerts, merged_entities)
+        score, factors = _risk(all_alerts, merged_entities, window_minutes)
         severities = [item.get("severity", "LOW") for item in all_alerts]
         severity = max(severities, key=lambda value: SEVERITY_BASE.get(value, 20))
         first_seen = min((item.get("event_timestamp") or item.get("timestamp", timestamp) for item in all_alerts), default=timestamp)

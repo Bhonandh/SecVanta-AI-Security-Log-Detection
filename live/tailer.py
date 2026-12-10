@@ -184,8 +184,11 @@ class LogTailer:
         return {**result, "path": item["path"], "missing": False, "offset": new_offset}
 
     def poll_once(self):
+        from live.anomaly import drain
+
         results = []
         with self._poll_lock:
+            drain()
             for item in self.files:
                 validate_path(self.root, item["path"])
                 try:

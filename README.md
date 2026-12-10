@@ -197,7 +197,18 @@ running at shutdown resumes on startup; explicit stop remains stopped.
 The API also exposes `GET /api/live/status`, `GET /api/live/feed?since=0`,
 and `POST /api/live/stop`. The feed uses an alert cursor (`next_id`); status
 includes the latest 50 ingestion events. Run one application worker: the
-ingestion lock and tailer are process-local. Stop monitoring before replacing
+ingestion lock, tailer, and anomaly state coordination are process-local. Startup
+warns when `WEB_CONCURRENCY` or `--workers` specifies more than one worker.
+Live anomaly alerts are capped at MEDIUM, have no confirmed MITRE mapping, and
+use a five-minute per-IP cooldown. An incident gets one 10-point risk bonus
+when a rule and ML alert share an IP or username within the correlation window;
+the existing distinct-detection bonus also applies and the total remains capped
+at 100. The model warms up per source and IP from clean one-minute event-time
+buckets. Installing `requirements-ml.txt` enables IsolationForest; otherwise
+the robust median/MAD fallback is used. Late events stay in the log store but
+are not scored if their anomaly bucket has closed; an ingestion notice records
+this. Rule evidence arriving later removes affected buckets from the baseline.
+Stop monitoring before replacing
 the configuration. Only complete newline-terminated lines are processed;
 missing files are watched for creation. Live data uses a rolling analysis
 record rather than a history entry for each poll.

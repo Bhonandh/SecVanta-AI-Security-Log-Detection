@@ -2,8 +2,10 @@
 import csv
 import io
 import json
+import logging
 import os
 import re
+import sys
 import threading
 import time
 from bisect import bisect_right
@@ -43,6 +45,7 @@ from collectors.collector import SIM_MAP, parse_auth_log_text, parse_apache_acce
 from collectors.structured import parse_structured_log_text
 from collectors.mixed import parse_mixed_log_text, StructuredFormats
 from live.service import LiveManager
+from live.anomaly import drain as drain_live_anomalies, rule_windows
 
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 MAX_UPLOAD_REQUEST_BYTES = MAX_UPLOAD_BYTES + 64 * 1024
@@ -52,6 +55,7 @@ _rate_lock = threading.Lock()
 _ingest_lock = threading.RLock()
 _auth_failures = {}
 _AUTH_LOCKOUT_SECONDS = 60
+logger = logging.getLogger(__name__)
 
 
 class UploadBodyLimitMiddleware:
@@ -359,7 +363,7 @@ def _process_analysis(source, source_type, name):
     )
 
 
-def _detect_batch(batch_id, timestamps, new_event_ids=None):
+def _detect_batch(batch_id, timestamps, new_event_ids=None, rule_alerts=None):
     correlated = {}
     if not timestamps:
         return correlated
@@ -380,6 +384,8 @@ def _detect_batch(batch_id, timestamps, new_event_ids=None):
             continue
         with store.analysis_window(batch_id, timestamp, new_event_ids):
             for alert in run_all(strict=True):
+                if rule_alerts is not None:
+                    rule_alerts.append(alert)
                 existing_ids = {item["id"] for item in store.get_incidents(limit=1000)}
                 incidents = correlate_alerts([alert])
                 correlated.update({incident["id"]: incident for incident in incidents})
@@ -412,6 +418,7 @@ def _process_analysis_events(events, source_type, name, lines_read, errors, igno
         ingested = duplicates = 0
         timestamps = set()
         new_event_ids = set()
+        new_events = []
         for event in events:
             line_number = event.get("_analysis_line_number")
             source_id = event.get("_analysis_source", source_type)
@@ -438,6 +445,7 @@ def _process_analysis_events(events, source_type, name, lines_read, errors, igno
             if created:
                 timestamps.add(log["timestamp"])
                 new_event_ids.add(log["id"])
+                new_events.append(log)
         if live_checkpoint is None:
             store.finish_analysis_batch(batch_id, ingested, duplicates)
             store.save_analysis_lines(batch_id, line_results, source_counts)
@@ -447,10 +455,15 @@ def _process_analysis_events(events, source_type, name, lines_read, errors, igno
             store.append_live_batch(batch_id, lines_read, ingested, duplicates, ignored, errors, source_counts)
             store.save_analysis_lines(batch_id, line_results, None)
             store.save_live_checkpoint(**live_checkpoint, batch_id=batch_id, start_line=start_line, count=lines_read)
-            correlated = _detect_batch(batch_id, timestamps, new_event_ids)
+            rule_alerts = []
+            correlated = _detect_batch(batch_id, timestamps, new_event_ids, rule_alerts)
+            store.enqueue_live_ml(batch_id, new_events, rule_windows(rule_alerts),
+                                  live_checkpoint["display_path"])
             batch = {"id": batch_id, "lines_read": lines_read, "ingested": ingested,
                      "duplicates": duplicates, "errors": errors}
     _enrich_incidents(correlated.values())
+    if live_checkpoint is not None:
+        drain_live_anomalies()
     return batch
 
 
@@ -464,6 +477,7 @@ def _process_ingestion(source, parser_type):
 
 @asynccontextmanager
 async def lifespan(_app):
+    _warn_multiple_workers()
     store.get_stats()
     correlate_alerts(store.get_alerts(resolved=False, limit=1000))
     manager = LiveManager()
@@ -473,6 +487,17 @@ async def lifespan(_app):
         yield
     finally:
         await manager.stop(persist=False)
+
+
+def _warn_multiple_workers():
+    values = [os.getenv("WEB_CONCURRENCY", "")]
+    for index, arg in enumerate(sys.argv):
+        if arg.startswith("--workers="):
+            values.append(arg.split("=", 1)[1])
+        elif arg == "--workers" and index + 1 < len(sys.argv):
+            values.append(sys.argv[index + 1])
+    if any(value.strip().isdigit() and int(value.strip()) > 1 for value in values):
+        logger.warning("Multiple server workers are configured; live ingestion and ML require exactly one worker")
 
 
 app = FastAPI(title="SecVanta", version="3.0.0", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
@@ -667,7 +692,7 @@ def analysis_delete(batch_id: str):
 def _analysis_csv(batch):
     output = io.StringIO()
     fields = ("record_type", "batch_id", "created_at", "line_number", "source", "format", "status",
-              "raw_line", "finding_id", "alert_type", "severity", "confidence",
+              "raw_line", "finding_id", "alert_type", "detection_source", "severity", "confidence",
               "description", "mitre_id", "incident_id", "evidence")
     writer = csv.DictWriter(output, fieldnames=fields)
     writer.writeheader()
@@ -688,10 +713,12 @@ def _analysis_csv(batch):
         writer.writerow({
             "record_type": "finding", "batch_id": batch["id"], "created_at": batch["created_at"],
             "finding_id": alert["id"], "alert_type": alert["alert_type"],
+            "detection_source": alert.get("detection_source", "rule"),
             "severity": alert["severity"], "confidence": alert["confidence"],
             "description": safe(alert["description"]), "mitre_id": alert["mitre_id"],
             "incident_id": alert.get("incident_id"),
-            "evidence": safe([item.get("raw_log", "") for item in alert.get("evidence", [])]),
+            "evidence": safe(alert.get("evidence", []) if alert.get("detection_source") == "ml"
+                             else [item.get("raw_log", "") for item in alert.get("evidence", [])]),
         })
     for error in batch.get("errors", []):
         writer.writerow({
@@ -755,7 +782,11 @@ def _analysis_pdf(batch):
                 f"{escape(str(evidence.get('timestamp', '')))}",
                 styles["BodyText"],
             ))
-            story.append(Preformatted(evidence.get("raw_log", ""), styles["Code"], maxLineLength=100))
+            evidence_text = (
+                json.dumps(evidence, ensure_ascii=False) if alert.get("detection_source") == "ml"
+                else evidence.get("raw_log", "")
+            )
+            story.append(Preformatted(evidence_text, styles["Code"], maxLineLength=100))
         story.append(Spacer(1, 6))
     story.append(Paragraph("Parsing Errors", styles["Heading2"]))
     if batch.get("errors"):
