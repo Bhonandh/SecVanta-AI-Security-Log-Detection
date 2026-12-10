@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Python-3.10%2B-blue?logo=python" alt="Python" />
+  <img src="https://img.shields.io/badge/Python-3.12%20tested-blue?logo=python" alt="Python 3.12 tested" />
   <img src="https://img.shields.io/badge/FastAPI-Backend-009688?logo=fastapi" alt="FastAPI" />
   <img src="https://img.shields.io/badge/React-Frontend-61DAFB?logo=react" alt="React" />
   <img src="https://img.shields.io/badge/SQLite-Database-003B57?logo=sqlite" alt="SQLite" />
@@ -19,14 +19,15 @@
 SecVanta is a local, AI-assisted SOC investigation platform for SSH authentication,
 Apache access, and documented synthetic EDR, DNS, DHCP, SQL Server Audit, and
 PostgreSQL Audit events. It normalizes source records, runs deterministic evidence-based
-detection rules, correlates findings into incidents, and persists analysis history and
-reports in SQLite.
+detection rules, correlates findings into incidents, persists analysis history in
+SQLite, and generates downloadable reports.
 
 Rather than treating every suspicious log entry as an isolated event, SecVanta analyzes activity across log sources, groups related alerts into incidents, and provides analysts with a centralized investigation dashboard. It combines deterministic, rule-based detection with optional AI-assisted analysis while retaining explainable detection results and original log lines.
 
 ### Why SecVanta?
 
 * **Centralized log analysis:** Analyze a single source or mixed SSH, Apache, and structured JSONL submissions in one workspace.
+* **Live monitoring:** Tail allowlisted files, resume from persisted checkpoints, and view findings and incidents as they arrive.
 * **Threat detection:** Detect authentication abuse, web attacks, endpoint behaviors, DNS indicators, DHCP conflicts, and database audit risks.
 * **Incident correlation:** Group related alerts using IP addresses, accounts, hosts, domains, paths, and timestamps.
 * **Persistent reports:** Reopen submissions with original input, per-line source attribution, counts, evidence, errors, and incident links.
@@ -57,6 +58,93 @@ Rather than treating every suspicious log entry as an isolated event, SecVanta a
 
 ---
 
+## Getting started
+
+The CI workflow tests Python 3.12 and Node.js 22. For local setup, install
+Python, Node.js and npm; live tailing and the rotation simulator use Unix
+file-descriptor operations, with the rotation demo requiring Linux.
+
+```bash
+git clone https://github.com/Bhonandh/SecVanta-AI-Security-Log-Detection.git
+cd SecVanta-AI-Security-Log-Detection
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+npm --prefix frontend ci
+npm --prefix frontend run build
+test -e .env || cp .env.example .env
+mkdir -p logs
+```
+
+Edit `.env` and replace `SENTINEL_PASSWORD` with a unique password of at least
+12 characters. Start the server from the repository root:
+
+```bash
+python app.py
+```
+
+Open [http://127.0.0.1:8000](http://127.0.0.1:8000) and sign in with
+`SENTINEL_USERNAME` and `SENTINEL_PASSWORD`. Choose **Manual Analysis** to
+paste or upload logs, or **Live Monitoring** to follow configured files.
+The application serves the built frontend; rebuild it after frontend changes.
+
+### Docker Compose
+
+With Docker and Compose installed, create `.env` from `.env.example` if it
+does not exist, set a unique `SENTINEL_PASSWORD` of at least 12 characters,
+then run:
+
+```bash
+docker compose up --build -d
+```
+
+Open [http://127.0.0.1:8000](http://127.0.0.1:8000). Compose stores SQLite
+data and live logs in separate named volumes. `docker compose down` stops the
+service without removing those volumes. The container uses one application
+worker and listens on all container interfaces; restrict host access as needed.
+
+### Configuration
+
+The application loads `.env` at startup. Existing environment variables take
+precedence. Restart the application after changing configuration.
+
+| Variable | Purpose | Default |
+| :--- | :--- | :--- |
+| `SENTINEL_USERNAME` | HTTP Basic authentication username | `admin` |
+| `SENTINEL_PASSWORD` | Authentication password; minimum 12 characters | Unset; protected endpoints return 503 |
+| `SENTINEL_SQLITE_FILE` | SQLite database path | `data/sentinel.db` |
+| `SECVANTA_LIVE_LOG_DIR` | Existing allowlisted directory for live files | Unset |
+| `SENTINEL_HOST`, `SENTINEL_PORT` | Listener used by `python app.py` | `127.0.0.1`, `8000` |
+| `SENTINEL_RATE_LIMIT`, `SENTINEL_RATE_WINDOW` | Ingestion rate limit and window in seconds | `60`, `60` |
+| `SENTINEL_LOG_TIMEZONE` | IANA timezone for timezone-naive syslog timestamps | `UTC` |
+| `SENTINEL_ALLOWED_ORIGINS` | Comma-separated additional trusted origins for API mutations | Unset |
+| `SENTINEL_INCIDENT_CORRELATION_WINDOW` | Incident correlation window in minutes | `60` |
+| `GEMINI_API_KEY`, `GEMINI_MODEL` | Optional incident analysis provider and model | Unset key; `gemini-2.0-flash` model |
+| `GROQ_API_KEY` | Optional legacy per-alert analysis provider | Unset |
+| `VIRUSTOTAL_API_KEY`, `ABUSEIPDB_API_KEY` | Optional IP threat-intelligence providers | Unset |
+
+Compose explicitly passes its configured environment variables to the
+container and overrides the SQLite and live-log paths; adding a variable to
+`.env` alone does not pass an unlisted variable into the container. See
+`config.py` for detection threshold and window settings.
+
+### Security and data handling
+
+The dashboard and protected API use HTTP Basic authentication. Use a trusted
+local network or TLS termination; Basic credentials are not encrypted by
+HTTP itself. Mutation requests with an `Origin` are checked against the host
+or the configured allowlist. The public `/api/health` endpoint requires no
+credentials. This prototype is not a hardened multi-user production service.
+
+Original log lines, findings, incidents, and live checkpoints are stored in
+SQLite and can contain sensitive data; generated reports can contain the same
+data. Limit access to the database, log directory, and exports. Optional AI
+and intelligence providers send relevant investigation data to external services
+when enabled; review their
+privacy policies before configuring keys. Do not commit `.env` or credentials.
+
+---
+
 ## Key Features
 
 ### Live monitoring
@@ -76,12 +164,17 @@ curl --user admin -X POST http://127.0.0.1:8000/api/live/start
 
 Sources are `ssh`, `apache`, or `auto`. The dashboard's **Live Monitoring**
 view polls for status, findings and incidents; it can also start and stop a
-configured monitor. Configuration persists in SQLite. Monitoring that was
+configured monitor. The top-of-page mode switch preserves the manual draft,
+and the selected mode is saved in browser local storage when available.
+Configuration persists in SQLite. Monitoring that was
 running at shutdown resumes on startup; explicit stop remains stopped.
 The API also exposes `GET /api/live/status`, `GET /api/live/feed?since=0`,
 and `POST /api/live/stop`. The feed uses an alert cursor (`next_id`); status
 includes the latest 50 ingestion events. Run one application worker: the
-ingestion lock and tailer are process-local.
+ingestion lock and tailer are process-local. Stop monitoring before replacing
+the configuration. Only complete newline-terminated lines are processed;
+missing files are watched for creation. Live data uses a rolling analysis
+record rather than a history entry for each poll.
 
 To generate logs locally, export the same directory and run:
 
@@ -345,10 +438,10 @@ database source. Normal selects and ordinary unions do not match this rule.
 
 ```mermaid
 flowchart TD
-    A[SSH Authentication Logs] --> C[Log Ingestion]
-    B[Apache Access Logs] --> C
-    N[EDR, DNS, DHCP and Database JSONL] --> C
-    X[Mixed Analysis Lines] --> C
+    A[Manual paste or upload] --> C[Log Ingestion]
+    B[Live files and checkpoints] --> C
+    N[SSH, Apache and structured sources] --> A
+    S[SSH, Apache and mixed-source lines] --> B
     C --> D[Parsing and Validation]
     D --> E[Security Detection Engines]
     E --> F[Alerts and Findings]
@@ -358,4 +451,101 @@ flowchart TD
     H --> J[Optional AI Investigation]
     J --> K[Structured AI Validation]
     I --> L[Security Dashboard]
+    K --> L
     L --> M[Investigation and Reports]
+```
+
+Manual submissions and live batches use the same ingestion, rule detection,
+and incident correlation pipeline. Detection windows use event timestamps,
+and duplicate evidence is not treated as a new event. Live ingestion retains
+file and line provenance for evidence. Detection and correlation do not
+depend on an AI provider.
+
+## API reference
+
+The authenticated interactive reference is available at
+[http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs), with its schema at
+`/openapi.json`. All `/api` endpoints except `/api/health` require HTTP Basic
+authentication. The following are the main workflows:
+
+| Method and path | Purpose |
+| :--- | :--- |
+| `GET /api/health` | Public health check |
+| `POST /api/analysis?source=...` | Analyze pasted text or an uploaded file |
+| `GET /api/analysis` / `GET /api/analysis/{id}` | List or reopen analysis history |
+| `PATCH` / `DELETE /api/analysis/{id}` | Rename or delete a history entry |
+| `GET /api/analysis/{id}/export/{pdf\|json\|csv}` | Download an analysis |
+| `PUT /api/live/config` | Configure relative watched paths and their sources |
+| `POST /api/live/start` / `POST /api/live/stop` | Start or stop the live worker |
+| `GET /api/live/status` | Read progress, file offsets, errors, lag and ingestion events |
+| `GET /api/live/feed?since=0` | Poll live alert/incident pairs using the returned `next_id` |
+| `GET /api/logs` / `GET /api/alerts` | Query persisted events or alerts |
+| `GET /api/incidents` / `GET /api/incidents/{id}` | List or inspect incidents |
+| `PATCH /api/incidents/{id}` / `POST /api/incidents/{id}/notes` | Update an incident or add a note |
+| `POST /api/incidents/{id}/analyze` | Run optional AI-assisted or fallback analysis |
+| `GET /api/reports/{pdf\|json\|csv}` | Export incidents; optionally filter by `incident_id` or `status` |
+
+For example, to submit an SSH line, replace `admin` if needed; curl prompts
+for the password:
+
+```bash
+curl --user admin 'http://127.0.0.1:8000/api/analysis?source=ssh' \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"2026-01-02T03:04:05Z host sshd[1000]: Failed password for admin from 192.0.2.1 port 50000 ssh2"}'
+```
+
+Upload requests are limited to 5 MiB. A single failure is not expected to
+trigger the default brute-force threshold; use current event timestamps and
+enough distinct lines when testing window-based rules.
+
+## Development and tests
+
+Install the backend development dependencies and frontend packages, then run
+the same build and test commands used by CI:
+
+```bash
+python -m pip install -r requirements-dev.txt
+npm --prefix frontend ci
+npm --prefix frontend run build
+npm --prefix frontend test
+pytest -q
+```
+
+The React app uses same-origin `/api` requests. The Vite configuration does
+not define an API proxy, so the built frontend served by FastAPI is the
+straightforward way to exercise the complete application locally.
+
+### Project layout
+
+| Path | Responsibility |
+| :--- | :--- |
+| `app.py`, `config.py` | FastAPI routes, authentication, shared pipeline and settings |
+| `collectors/` | SSH, Apache, structured and mixed-source parsing |
+| `detections/`, `alerts/` | Rule-based detection and alert handling |
+| `incidents/` | Incident correlation and management |
+| `database/` | SQLite storage, migrations and analysis history |
+| `live/` | Checkpointed file tailing and live worker lifecycle |
+| `ai_engine/`, `intelligence/` | Optional investigation and IP intelligence providers |
+| `frontend/` | React dashboard and frontend tests |
+| `tools/`, `tests/` | Live-log simulator and backend tests |
+| `docs/PHASE1.md` | Live-monitoring scope and reliability contract |
+
+## Troubleshooting
+
+* **Login or API returns 503:** set `SENTINEL_PASSWORD` to at least 12
+  characters and restart the application.
+* **Frontend is not built:** run `npm --prefix frontend ci` followed by
+  `npm --prefix frontend run build`, then reload the page.
+* **Live monitoring will not start:** create the configured live directory,
+  ensure the application can read it, and configure at least one relative
+  file path through the API. Stop the monitor before changing its files.
+* **No live finding:** make sure the writer appends newline-terminated lines
+  in a supported format and source, check status for errors and lag, and use
+  event timestamps and counts that satisfy the relevant detection window.
+* **Possible gap reported:** inspect ingestion events and retained rotated
+  files; see [Reliability and rotation](#reliability-and-rotation). A gap
+  warning is not a guarantee that lost data can be recovered.
+
+## License
+
+SecVanta is distributed under the [MIT License](LICENSE).
