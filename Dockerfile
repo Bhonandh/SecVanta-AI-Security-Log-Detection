@@ -15,4 +15,4 @@ COPY --from=frontend-build /build/frontend/dist ./frontend/dist
 RUN mkdir -p /app/data /app/live-logs && chown -R 10001:10001 /app/data /app/live-logs
 USER 10001:10001
 EXPOSE 8000
-CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
