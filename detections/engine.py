@@ -10,10 +10,12 @@ from urllib.parse import unquote_plus
 
 from config import settings
 from detections.structured import structured_matches, structured_event_data
+from detections.prompt_injection import enabled as prompt_injection_enabled, matches_event
 from database.store import (
     add_log, get_logs_since, add_alert, alert_exists_since,
     alert_exists_fingerprint, get_latest_log_timestamp, _timestamp_epoch,
     current_analysis_window, is_new_batch_evidence, get_event_line_metadata,
+    get_prompt_injection_alert, update_prompt_injection_alert,
 )
 
 logger = logging.getLogger(__name__)
@@ -664,6 +666,52 @@ def detect_structured_sources():
 
 
 # ── Run All ───────────────────────────────────────────────────────────────────
+def detect_prompt_injection():
+    if not prompt_injection_enabled():
+        return []
+    by_ip = {}
+    for log in get_logs_since(5):
+        hits = matches_event(log)
+        if hits:
+            by_ip.setdefault(log["source_ip"], []).append((log, hits))
+    results = []
+    for ip, matches in by_ip.items():
+        records = _event_evidence([log for log, _ in matches])
+        if not is_new_batch_evidence(records):
+            continue
+        new_record = next(item for item in records if is_new_batch_evidence([item]))
+        records.remove(new_record)
+        records.insert(0, new_record)
+        logs_by_id = {log.get("id"): log for log, _ in matches}
+        for record in records:
+            log = logs_by_id.get(record.get("event_id"))
+            if log:
+                record["user_agent"] = log.get("user_agent", "")
+                record["structured_data_json"] = log.get("structured_data_json", "")
+        severity = "MEDIUM" if len(matches) >= 2 or any(len(hits) >= 3 for _, hits in matches) else "LOW"
+        timestamp = max(log["timestamp"] for log, _ in matches)
+        existing = get_prompt_injection_alert(ip, timestamp, 5)
+        if existing:
+            ids = {item.get("event_id") for item in records if item.get("event_id") is not None}
+            existing_ids = {item.get("event_id") for item in existing["evidence"] if item.get("event_id") is not None}
+            if ids and existing_ids and len(ids | existing_ids) >= 2:
+                severity = "MEDIUM"
+            updated = update_prompt_injection_alert(existing["id"], severity, records)
+            if updated:
+                updated["_updated_existing"] = True
+                results.append(updated)
+            continue
+        alert = _alert(
+            "ai_prompt_injection", severity, ip,
+            f"Text aimed at AI tools detected from {ip}", "", "", "",
+            evidence=records[:10], confidence="MEDIUM",
+            remediation=["Review the source and preserve the original evidence."],
+        )
+        if alert:
+            results.append(alert)
+    return results
+
+
 def run_all(*, strict=False):
     alerts = []
     for fn in [detect_brute_force, detect_port_scan, detect_malware_ioc,
@@ -674,7 +722,8 @@ def run_all(*, strict=False):
                detect_apache_sql_injection, detect_apache_xss,
                detect_apache_traversal_lfi, detect_apache_sensitive_path_probing,
                detect_apache_suspicious_methods, detect_apache_404_bursts,
-               detect_apache_abnormal_activity, detect_structured_sources]:
+               detect_apache_abnormal_activity, detect_structured_sources,
+               detect_prompt_injection]:
         try:
             alerts.extend(fn() or [])
         except Exception as exc:

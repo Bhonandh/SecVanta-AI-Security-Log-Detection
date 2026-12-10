@@ -50,6 +50,7 @@ export default function LiveMonitoring({
   const cursor = useRef(0);
   const anomalyCursor = useRef(0);
   const pendingItems = useRef([]);
+  const pendingUpdates = useRef([]);
   const highlightTimers = useRef(new Set());
   const pausedRef = useRef(paused);
   const actionRetry = useRef(null);
@@ -90,6 +91,15 @@ export default function LiveMonitoring({
         if (!active) return;
         setStatus(nextStatus);
         cursor.current = feed.next_id ?? cursor.current;
+        if (Array.isArray(feed.updated_alerts) && feed.updated_alerts.length) {
+          if (pausedRef.current) {
+            pendingUpdates.current = feed.updated_alerts;
+          } else {
+            const updates = new Map(feed.updated_alerts.map(alert => [alert.id, alert]));
+            setItems(previous => previous.map(item => updates.has(item.id)
+              ? { ...item, alert: updates.get(item.id) } : item));
+          }
+        }
         if (Array.isArray(feed.items) && feed.items.length) {
           const incoming = [...feed.items].reverse();
           if (pausedRef.current) {
@@ -157,7 +167,16 @@ export default function LiveMonitoring({
   }, [apiFetch, entityMinutes, refreshToken, selectedIncidentId, onAiStatus, onMlStatus, onIncidentUpdate]);
 
   useEffect(() => {
-    if (paused || !pendingItems.current.length) return;
+    if (paused) return;
+    if (pendingUpdates.current.length) {
+      const updates = new Map(pendingUpdates.current.map(alert => [alert.id, alert]));
+      setItems(previous => previous.map(item => updates.has(item.id)
+        ? { ...item, alert: updates.get(item.id) } : item));
+      pendingItems.current = pendingItems.current.map(item => updates.has(item.id)
+        ? { ...item, alert: updates.get(item.id) } : item);
+      pendingUpdates.current = [];
+    }
+    if (!pendingItems.current.length) return;
     const pending = pendingItems.current;
     pendingItems.current = [];
     setItems(previous => [...pending, ...previous].slice(0, MAX_FEED_ITEMS));

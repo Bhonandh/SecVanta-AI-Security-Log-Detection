@@ -146,6 +146,8 @@ precedence. Restart the application after changing configuration.
 | `SENTINEL_ALLOWED_ORIGINS` | Comma-separated additional trusted origins for API mutations | Unset |
 | `SENTINEL_INCIDENT_CORRELATION_WINDOW` | Incident correlation window in minutes | `60` |
 | `SECVANTA_AI_PROVIDER` | Unified analysis provider (`gemini` or `groq`) | `gemini` |
+| `SECVANTA_PROMPT_INJECTION_ENABLED` | Enable prompt-injection alerts (provider protections remain enabled) | `true` |
+| `SECVANTA_PROMPT_INJECTION_PATTERNS` | JSON array of additional literal phrases, maximum 100 phrases of 500 characters each | `[]` |
 | `SECVANTA_DEMO_MODE` | Enables operator-selected synthetic baseline seeding | `false` |
 | `GEMINI_API_KEY`, `GEMINI_MODEL` | Optional Gemini key and model | Unset key; `gemini-2.0-flash` model |
 | `GROQ_API_KEY`, `GROQ_MODEL` | Optional Groq key and model | Unset key; `llama-3.3-70b-versatile` model |
@@ -219,6 +221,24 @@ switching it off. Missing keys or provider failures produce a labelled
 rule-based fallback. The worker debounces for two seconds, limits analysis to
 six per minute, uses an eight-second socket timeout (not a total request
 deadline) and keeps at most 1,000 incidents queued.
+The `ai_prompt_injection` rule flags instruction-like content aimed at AI tools.
+It decodes URLs twice, applies Unicode NFKC, removes invisible and bidi controls,
+and matches case-insensitively. A match is LOW; three different patterns in one
+line or two distinct events from one source within five event-time minutes make
+it MEDIUM. Repeats during the cooldown upgrade the existing alert instead of
+creating another. Legitimate structured `severity` and `risk_score` metadata
+alone are not treated as forged instructions. These alerts have no confirmed
+ATT&CK mapping.
+
+Before a provider request, matching evidence lines and matching untrusted
+values are replaced with a placeholder; other untrusted text is stripped of
+control characters and enclosed in a random per-request delimiter. The count
+reflects distinct evidence lines included in the prepared prompt; `null` means
+no count is available, including rule-based fallback. Generated text is
+filtered for URLs and Markdown links/images. An AI conclusion that conflicts
+with HIGH or CRITICAL rule severity is flagged for review, not used to change
+risk or confirmed mappings. Pattern matching is not a guarantee against every
+prompt-injection technique; review provider data handling before use.
 `python -m tools.try_provider --confirm-network` sends only
 synthetic demo data to the selected provider; use `--provider groq` for Groq.
 The authenticated Live AI & Anomalies view shows persisted anomaly evidence and
@@ -244,8 +264,9 @@ export SECVANTA_LIVE_LOG_DIR="$PWD/logs"
 python tools/simulate_logs.py --file simulated.log --scenario ssh_bruteforce --rate 5 --count 10 --seed 42
 ```
 
-Scenarios are `normal`, `ssh_bruteforce`, `web_scan`, `sqli_probe`, and
-`password_spray`. `--rate` is lines per second; `--count 0` runs until
+Scenarios are `normal`, `ssh_bruteforce`, `web_scan`, `sqli_probe`,
+`password_spray`, and `prompt_injection` (mixed Apache and SSH; use an `auto`
+source). `--rate` is lines per second; `--count 0` runs until
 interrupted. The seed fixes random choices, while timestamps use the current
 time. `normal` is intended to produce no alerts.
 

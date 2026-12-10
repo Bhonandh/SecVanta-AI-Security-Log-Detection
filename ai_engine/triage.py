@@ -8,6 +8,7 @@ import time
 from concurrent.futures import Future
 
 from ai_engine.providers import DEFAULT_TIMEOUT, analyze_incident, select_provider
+from detections.prompt_injection import extra_patterns
 from database import store
 
 DEBOUNCE_SECONDS = 2
@@ -19,7 +20,10 @@ logger = logging.getLogger(__name__)
 
 def state_hash(incident):
     material = [incident["id"], incident["risk_score"],
-                sorted(alert["id"] for alert in incident.get("alerts", []))]
+                sorted(alert["id"] for alert in incident.get("alerts", [])),
+                sorted((alert["id"], alert["severity"], json.dumps(alert.get("evidence", []), sort_keys=True))
+                       for alert in incident.get("alerts", [])
+                       if alert.get("alert_type") == "ai_prompt_injection")]
     return hashlib.sha256(json.dumps(material, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -56,7 +60,7 @@ def enqueue(incident_id, *, now=None, debounce=DEBOUNCE_SECONDS, max_queue=MAX_Q
 
 
 def _cache_key(digest, provider):
-    identity = [digest, provider.name, provider.model, bool(provider.api_key)]
+    identity = [digest, provider.name, provider.model, bool(provider.api_key), "prompt-hardening-v1", extra_patterns()]
     return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
 
 

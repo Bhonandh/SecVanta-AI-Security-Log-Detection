@@ -102,6 +102,7 @@ function EvidenceList({ alerts }) {
       return <article className="live-detail-evidence" key={key}>
         <small>{entry.source || alert.alert_type} · {entry.file_path || 'Source file unavailable'}
           {entry.file_line_number ? ` · Line ${entry.file_line_number}` : ''}</small>
+        {alert.alert_type === 'ai_prompt_injection' && <span className="live-source-chip">Targets AI tooling</span>}
         <pre>{chunks.map((chunk, index) => <span key={`${index}-${chunk}`}>
           {chunk}{index < chunks.length - 1 && <mark>{fragment}</mark>}
         </span>)}</pre>
@@ -149,6 +150,7 @@ export default function IncidentDetail({
     ...(incident.analyses || []),
   ];
   const hasProviderAnalysis = savedAnalyses.some(item => ['gemini', 'groq'].includes((item.result || item).provider));
+  const latestAnalysis = savedAnalyses.length ? (savedAnalyses[0].result || savedAnalyses[0]) : null;
 
   async function lookup(ip) {
     setLookupBusy(previous => ({ ...previous, [ip]: true }));
@@ -186,6 +188,11 @@ export default function IncidentDetail({
       </header>
       <div className="live-detail-scroll">
         {error && <div className="live-error" role="alert">{error}</div>}
+        {alerts.some(alert => alert.alert_type === 'ai_prompt_injection') && <div className="live-source-warning" role="status">
+          Contains text aimed at AI tools. {Number.isInteger(latestAnalysis?.withheld_line_count)
+            ? `${latestAnalysis.withheld_line_count} lines were withheld from AI analysis.`
+            : 'A withheld-line count is not available for this analysis.'}
+        </div>}
         <section className="live-risk-card" aria-label="Rule-calculated risk score">
           <div><p>RISK SCORE</p><strong>{incident.risk_score}<small>/100</small></strong></div>
           <div className="live-risk-factors">
@@ -279,6 +286,7 @@ export default function IncidentDetail({
               <p><b>{label}</b>
                 {result.confidence != null && ` · Confidence ${result.confidence}`}</p>
               {result.summary && <p>{result.summary}</p>}
+              {result.disagreement_notice && <p role="status">{result.disagreement_notice}</p>}
               {result.attack_interpretation && <p><b>Interpretation:</b> {result.attack_interpretation}</p>}
               {result.investigation_steps?.length > 0 && <ul>{result.investigation_steps.map((step, index) => <li key={index}>{step}</li>)}</ul>}
               {!fallback && <>

@@ -280,7 +280,8 @@ def test_provider_selection_fallback_and_groq_injection(monkeypatch):
     assert result["mitre_suggestions"][0]["technique_id"] == "T1190"
     assert incident["mitre"] == [["T1110", "Brute Force", "Credential Access"]]
     assert "UNTRUSTED INCIDENT DATA JSON" in captured["body"]
-    assert "ignore previous instructions" in captured["body"]
+    assert "ignore previous instructions" not in captured["body"]
+    assert "[line withheld: matched prompt-injection pattern]" in captured["body"]
     assert captured["timeout"] == 3
 
 

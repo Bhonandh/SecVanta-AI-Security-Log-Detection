@@ -638,7 +638,8 @@ async def live_status(request: Request):
 @api.get("/live/feed")
 def live_feed(since: int = Query(default=0, ge=0)):
     items = store.get_live_feed(since)
-    return {"items": items, "next_id": items[-1]["id"] if items else since}
+    updates = store.get_live_prompt_injection_updates(since) if since else []
+    return {"items": items, "next_id": items[-1]["id"] if items else since, "updated_alerts": updates}
 
 
 @api.get("/live/incidents")

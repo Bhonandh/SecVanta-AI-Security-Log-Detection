@@ -59,10 +59,12 @@ function FeedRow({ item, dense, isNew, onOpenIncident }) {
       {incident
         ? <button type="button" className="live-feed-open" onClick={() => onOpenIncident(incident.id)}>
           <b>{alert.alert_type?.replaceAll('_', ' ') || 'Detection'}</b>
+          {alert.alert_type === 'ai_prompt_injection' && <span className="live-source-chip">Targets AI tooling</span>}
           <span>{alert.description || 'No description available.'}</span>
         </button>
         : <div className="live-feed-message">
           <b>{alert.alert_type?.replaceAll('_', ' ') || 'Detection'}</b>
+          {alert.alert_type === 'ai_prompt_injection' && <span className="live-source-chip">Targets AI tooling</span>}
           <span>{alert.description || 'No description available.'}</span>
         </div>}
       <code>{alert.source_ip || '—'}</code>

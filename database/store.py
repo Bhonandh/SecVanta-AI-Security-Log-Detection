@@ -694,6 +694,44 @@ def get_alert(alert_id):
         return _alert_dict(row) if row else None
 
 
+def get_prompt_injection_alert(source_ip, timestamp, minutes):
+    epoch = _timestamp_epoch(timestamp)
+    cutoff = datetime.fromtimestamp(epoch - minutes * 60, timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+    end = datetime.fromtimestamp(epoch + minutes * 60, timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+    with _db() as conn:
+        row = conn.execute(
+            """SELECT a.*, ia.incident_id FROM alerts a
+               LEFT JOIN incident_alerts ia ON ia.alert_id=a.id
+               WHERE a.alert_type='ai_prompt_injection' AND a.source_ip=? AND a.resolved=0
+               AND COALESCE(a.event_timestamp,a.timestamp)>=?
+               AND COALESCE(a.event_timestamp,a.timestamp)<=?
+               ORDER BY a.id DESC LIMIT 1""", (source_ip, cutoff, end)
+        ).fetchone()
+        return _alert_dict(row) if row else None
+
+
+def update_prompt_injection_alert(alert_id, severity, evidence):
+    with _db() as conn:
+        row = conn.execute("SELECT * FROM alerts WHERE id=? AND alert_type='ai_prompt_injection' AND resolved=0",
+                           (alert_id,)).fetchone()
+        if not row:
+            return None
+        alert = _alert_dict(row)
+        combined = alert['evidence'][:]
+        seen = {item.get('event_id') or json.dumps(item, sort_keys=True) for item in combined}
+        for item in evidence:
+            key = item.get('event_id') or json.dumps(item, sort_keys=True)
+            if key not in seen and len(combined) < 10:
+                combined.append(item)
+                seen.add(key)
+        new_severity = 'MEDIUM' if severity == 'MEDIUM' or alert['severity'] == 'MEDIUM' else 'LOW'
+        if combined == alert['evidence'] and new_severity == alert['severity']:
+            return None
+        conn.execute("UPDATE alerts SET severity=?,evidence_json=? WHERE id=?",
+                     (new_severity, json.dumps(combined), alert_id))
+        return get_alert(alert_id)
+
+
 def ml_alert_exists_near(source_ip, timestamp, minutes):
     epoch = _timestamp_epoch(timestamp)
     start = datetime.fromtimestamp(epoch - minutes * 60, timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
@@ -851,6 +889,17 @@ def get_live_feed(since=0, limit=100):
     return [{'id': alert['id'], 'alert': alert,
              'incident': get_incident(alert['incident_id'], include_details=False) if alert['incident_id'] else None}
             for alert in alerts]
+
+
+def get_live_prompt_injection_updates(since, limit=200):
+    with _db() as conn:
+        rows = conn.execute('''SELECT a.*,ia.incident_id FROM live_session s
+                            JOIN analysis_alerts ba ON ba.batch_id=s.batch_id
+                            JOIN alerts a ON a.id=ba.alert_id
+                            LEFT JOIN incident_alerts ia ON ia.alert_id=a.id
+                            WHERE s.singleton=1 AND a.alert_type='ai_prompt_injection' AND a.id<=?
+                            ORDER BY a.id DESC LIMIT ?''', (since, limit)).fetchall()
+        return [_alert_dict(row) for row in rows]
 
 
 def get_live_anomalies(since=0, limit=100):
