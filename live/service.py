@@ -34,13 +34,19 @@ class LiveManager:
                 logger.error("Unable to resume live monitoring: %s", exc)
                 await asyncio.to_thread(store.save_live_configuration, config["files"], False)
 
-    async def configure(self, files):
+    async def configure(self, files, ai_auto=None):
         async with self._lock:
-            if self.running:
-                raise RuntimeError("Stop live monitoring before changing its configuration")
-            monitor = await asyncio.to_thread(LogTailer, files)
-            monitor.close()
-            await asyncio.to_thread(store.save_live_configuration, files, False)
+            if files is None:
+                if ai_auto is None:
+                    raise ValueError("Provide files or ai_auto")
+                config = await asyncio.to_thread(store.get_live_configuration)
+                await asyncio.to_thread(store.save_live_configuration, config["files"], config["running"], ai_auto)
+            else:
+                if self.running:
+                    raise RuntimeError("Stop live monitoring before changing its configuration")
+                monitor = await asyncio.to_thread(LogTailer, files)
+                monitor.close()
+                await asyncio.to_thread(store.save_live_configuration, files, False, ai_auto)
             self._error = None
 
     async def start(self):

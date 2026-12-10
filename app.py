@@ -39,6 +39,7 @@ from detections.engine import run_all
 from incidents.service import correlate_alerts
 from ai_engine.analyst import analyze_alert
 from ai_engine.providers import analyze_incident
+from ai_engine.triage import TriageWorker, enqueue as enqueue_triage
 from intelligence import intel
 from intelligence.intel import check_ip
 from collectors.collector import SIM_MAP, parse_auth_log_text, parse_apache_access_log_text
@@ -280,7 +281,8 @@ class LiveFile(BaseModel):
 
 class LiveConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    files: list[LiveFile] = Field(max_length=32)
+    files: list[LiveFile] | None = Field(default=None, max_length=32)
+    ai_auto: bool | None = None
 
 
 _ANALYSIS_PARSERS = {
@@ -391,6 +393,9 @@ def _detect_batch(batch_id, timestamps, new_event_ids=None, rule_alerts=None):
                 correlated.update({incident["id"]: incident for incident in incidents})
                 relation = "existing" if incidents and incidents[0]["id"] in existing_ids else "new"
                 store.link_analysis_alert(batch_id, alert["id"], relation)
+                if rule_alerts is not None:
+                    for incident in incidents:
+                        enqueue_triage(incident["id"])
     store.snapshot_analysis_incidents(batch_id, only_missing=new_event_ids is not None)
     return correlated
 
@@ -481,12 +486,18 @@ async def lifespan(_app):
     store.get_stats()
     correlate_alerts(store.get_alerts(resolved=False, limit=1000))
     manager = LiveManager()
+    worker = TriageWorker()
     _app.state.live = manager
-    await manager.restore()
+    _app.state.triage = worker
+    worker.start()
     try:
+        await manager.restore()
         yield
     finally:
-        await manager.stop(persist=False)
+        try:
+            await manager.stop(persist=False)
+        finally:
+            await run_in_threadpool(worker.stop)
 
 
 def _warn_multiple_workers():
@@ -585,12 +596,14 @@ def analysis_history(limit: int = Query(default=100, ge=1, le=500),
 @api.put("/live/config")
 async def live_config(body: LiveConfig, request: Request):
     try:
-        await request.app.state.live.configure([item.model_dump() for item in body.files])
+        files = [item.model_dump() for item in body.files] if body.files is not None else None
+        await request.app.state.live.configure(files, ai_auto=body.ai_auto)
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"files": [item.model_dump() for item in body.files]}
+    config = await run_in_threadpool(store.get_live_configuration)
+    return {"files": config["files"], "ai_auto": config["ai_auto"]}
 
 
 @api.post("/live/start")
@@ -855,7 +868,9 @@ def alert_analysis(alert_id: int):
     alert = store.get_alert(alert_id)
     if not alert:
         raise HTTPException(status_code=404, detail="Not found")
-    return analyze_alert(alert)
+    result = analyze_alert(alert)
+    saved = store.save_analysis(alert.get("incident_id"), result, provider=result["provider"], alert_id=alert_id)
+    return {**result, "saved": True, "analysis_id": saved["id"]}
 
 
 @api.post("/ingest")

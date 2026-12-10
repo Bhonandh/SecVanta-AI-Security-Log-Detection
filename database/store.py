@@ -5,16 +5,17 @@ import os
 import sqlite3
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import datetime, timezone
-from threading import RLock
+from threading import Lock, RLock
 
 from config import settings
 
 DB_PATH = settings.sqlite_file
 JSON_PATH = settings.data_file
 _init_lock = RLock()
+ai_provider_start_lock = Lock()
 _initialized_paths = set()
 _transaction = ContextVar('store_transaction', default=None)
 _analysis_window = ContextVar('analysis_window', default=None)
@@ -93,7 +94,8 @@ CREATE TABLE IF NOT EXISTS live_session (
 );
 CREATE TABLE IF NOT EXISTS live_configuration (
     singleton INTEGER PRIMARY KEY CHECK (singleton=1),
-    files_json TEXT NOT NULL DEFAULT '[]', running INTEGER NOT NULL DEFAULT 0
+    files_json TEXT NOT NULL DEFAULT '[]', running INTEGER NOT NULL DEFAULT 0,
+    ai_auto INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS live_offsets (
     path TEXT PRIMARY KEY, inode INTEGER NOT NULL, device INTEGER NOT NULL,
@@ -122,8 +124,17 @@ CREATE TABLE IF NOT EXISTS incident_history (
 CREATE TABLE IF NOT EXISTS ai_analyses (
     id INTEGER PRIMARY KEY, incident_id TEXT REFERENCES incidents(id) ON DELETE CASCADE,
     alert_id INTEGER REFERENCES alerts(id) ON DELETE CASCADE,
-    provider TEXT NOT NULL, result_json TEXT NOT NULL, created_at TEXT NOT NULL
+    provider TEXT NOT NULL, result_json TEXT NOT NULL, created_at TEXT NOT NULL,
+    state_hash TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS ai_triage_jobs (
+    incident_id TEXT PRIMARY KEY REFERENCES incidents(id) ON DELETE CASCADE,
+    state_hash TEXT NOT NULL, scheduled_at REAL NOT NULL, revision INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS ai_triage_cache (
+    cache_key TEXT PRIMARY KEY, result_json TEXT NOT NULL, created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ai_triage_attempts (id INTEGER PRIMARY KEY, attempted_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS intel (
     id INTEGER PRIMARY KEY, ip_address TEXT NOT NULL UNIQUE,
     is_malicious INTEGER, reputation_score INTEGER,
@@ -190,6 +201,12 @@ def _initialize(conn, db_path):
             conn.execute('ALTER TABLE live_offsets ADD COLUMN head_size INTEGER NOT NULL DEFAULT 0')
         if 'head_hash' not in live_columns:
             conn.execute("ALTER TABLE live_offsets ADD COLUMN head_hash TEXT NOT NULL DEFAULT ''")
+        live_config_columns = {row['name'] for row in conn.execute('PRAGMA table_info(live_configuration)')}
+        if 'ai_auto' not in live_config_columns:
+            conn.execute('ALTER TABLE live_configuration ADD COLUMN ai_auto INTEGER NOT NULL DEFAULT 0')
+        analysis_columns = {row['name'] for row in conn.execute('PRAGMA table_info(ai_analyses)')}
+        if 'state_hash' not in analysis_columns:
+            conn.execute("ALTER TABLE ai_analyses ADD COLUMN state_hash TEXT NOT NULL DEFAULT ''")
         incident_columns = {row['name'] for row in conn.execute('PRAGMA table_info(incidents)')}
         if 'severity_override' not in incident_columns:
             conn.execute('ALTER TABLE incidents ADD COLUMN severity_override INTEGER NOT NULL DEFAULT 0')
@@ -708,17 +725,23 @@ def get_live_offset(path):
 
 def get_live_configuration():
     with _db() as conn:
-        row = conn.execute('SELECT files_json,running FROM live_configuration WHERE singleton=1').fetchone()
-        return {'files': _json(row['files_json'], []), 'running': bool(row['running'])} if row else {
-            'files': [], 'running': False,
+        row = conn.execute('SELECT files_json,running,ai_auto FROM live_configuration WHERE singleton=1').fetchone()
+        return {'files': _json(row['files_json'], []), 'running': bool(row['running']),
+                'ai_auto': bool(row['ai_auto'])} if row else {
+            'files': [], 'running': False, 'ai_auto': False,
         }
 
 
-def save_live_configuration(files, running):
-    with _db() as conn:
-        conn.execute('''INSERT INTO live_configuration(singleton,files_json,running) VALUES(1,?,?)
-                        ON CONFLICT(singleton) DO UPDATE SET files_json=excluded.files_json,
-                        running=excluded.running''', (json.dumps(files), int(running)))
+def save_live_configuration(files, running, ai_auto=None):
+    with ai_provider_start_lock if ai_auto is not None else nullcontext():
+        with _db() as conn:
+            conn.execute('''INSERT INTO live_configuration(singleton,files_json,running,ai_auto) VALUES(1,?,?,?)
+                            ON CONFLICT(singleton) DO UPDATE SET files_json=excluded.files_json,
+                            running=excluded.running,
+                            ai_auto=CASE WHEN ? IS NULL THEN live_configuration.ai_auto ELSE excluded.ai_auto END''',
+                         (json.dumps(files), int(running), int(bool(ai_auto)), ai_auto))
+            if ai_auto is False:
+                conn.execute('DELETE FROM ai_triage_jobs')
 
 
 def get_live_summary():
@@ -1298,10 +1321,11 @@ def add_incident_note(incident_id, note, author='analyst'):
         return dict(conn.execute('SELECT * FROM incident_notes WHERE id=?', (cursor.lastrowid,)).fetchone())
 
 
-def save_analysis(incident_id, result, provider='fallback', alert_id=None):
+def save_analysis(incident_id, result, provider='fallback', alert_id=None, state_hash=''):
     with _db() as conn:
-        cursor = conn.execute('INSERT INTO ai_analyses(incident_id,alert_id,provider,result_json,created_at) VALUES(?,?,?,?,?)',
-                              (incident_id, alert_id, provider, json.dumps(result), now_ts()))
+        cursor = conn.execute('''INSERT INTO ai_analyses
+                              (incident_id,alert_id,provider,result_json,created_at,state_hash) VALUES(?,?,?,?,?,?)''',
+                              (incident_id, alert_id, provider, json.dumps(result), now_ts(), state_hash))
         return _analysis_dict(conn.execute('SELECT * FROM ai_analyses WHERE id=?', (cursor.lastrowid,)).fetchone())
 
 

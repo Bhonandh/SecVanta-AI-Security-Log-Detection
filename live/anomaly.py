@@ -5,6 +5,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 
 from ai_engine.anomaly import AnomalyCore
+from ai_engine.triage import enqueue as enqueue_triage
 from database import store
 from incidents.service import correlate_alerts
 
@@ -65,6 +66,8 @@ def _publish(batch_id, result):
     incidents = correlate_alerts([alert])
     relation = "existing" if incidents and incidents[0]["id"] in existing_ids else "new"
     store.link_analysis_alert(batch_id, alert["id"], relation)
+    for incident in incidents:
+        enqueue_triage(incident["id"])
     store.snapshot_analysis_incidents(batch_id, only_missing=True)
 
 

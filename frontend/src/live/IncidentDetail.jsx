@@ -144,6 +144,7 @@ export default function IncidentDetail({
     ...(analysis ? [{ id: 'current-analysis', result: analysis }] : []),
     ...(incident.analyses || []),
   ];
+  const hasProviderAnalysis = savedAnalyses.some(item => ['gemini', 'groq'].includes((item.result || item).provider));
 
   async function lookup(ip) {
     setLookupBusy(previous => ({ ...previous, [ip]: true }));
@@ -261,22 +262,26 @@ export default function IncidentDetail({
 
         <section className="live-detail-card" aria-labelledby="triage-title">
           <header className="live-detail-card-heading"><div><h3 id="triage-title">
-            {savedAnalyses.length ? 'AI triage' : 'Rule-based fallback'}
-          </h3><p>{savedAnalyses.length ? 'Saved analysis results' : 'No AI analysis is available for this incident.'}</p></div>
+            {savedAnalyses.length && !hasProviderAnalysis ? 'Rule-based fallback' : 'Triage results'}
+          </h3><p>{savedAnalyses.length ? 'Analysis results' : 'No analysis is available for this incident.'}</p></div>
             {onAnalyze && <button type="button" className="live-button secondary" onClick={onAnalyze}>Analyze incident</button>}
           </header>
           {savedAnalyses.map(item => {
             const result = item.result || item;
+            const fallback = result.provider === 'fallback' || result.source === 'rule_based';
+            const label = fallback ? 'Rule-based fallback' : result.label || result.provider || 'Provider unavailable';
             return <div className="live-triage-result" key={item.id}>
-              <p><b>{result.provider || 'Provider unavailable'}</b>
+              <p><b>{label}</b>
                 {result.confidence != null && ` · Confidence ${result.confidence}`}</p>
               {result.summary && <p>{result.summary}</p>}
               {result.attack_interpretation && <p><b>Interpretation:</b> {result.attack_interpretation}</p>}
               {result.investigation_steps?.length > 0 && <ul>{result.investigation_steps.map((step, index) => <li key={index}>{step}</li>)}</ul>}
-              <h4>AI-suggested, unconfirmed</h4>
-              {result.mitre_suggestions?.length
-                ? result.mitre_suggestions.map((item, index) => <p key={index}>{item.technique_id} · {item.technique}: {item.reason}</p>)
-                : <p>No AI-suggested mappings.</p>}
+              {!fallback && <>
+                <h4>AI-suggested, unconfirmed</h4>
+                {result.mitre_suggestions?.length
+                  ? result.mitre_suggestions.map((item, index) => <p key={index}>{item.technique_id} · {item.technique}: {item.reason}</p>)
+                  : <p>No AI-suggested mappings.</p>}
+              </>}
             </div>;
           })}
         </section>

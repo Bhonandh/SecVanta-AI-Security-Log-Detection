@@ -145,8 +145,9 @@ precedence. Restart the application after changing configuration.
 | `SENTINEL_LOG_TIMEZONE` | IANA timezone for timezone-naive syslog timestamps | `UTC` |
 | `SENTINEL_ALLOWED_ORIGINS` | Comma-separated additional trusted origins for API mutations | Unset |
 | `SENTINEL_INCIDENT_CORRELATION_WINDOW` | Incident correlation window in minutes | `60` |
-| `GEMINI_API_KEY`, `GEMINI_MODEL` | Optional incident analysis provider and model | Unset key; `gemini-2.0-flash` model |
-| `GROQ_API_KEY` | Optional legacy per-alert analysis provider | Unset |
+| `SECVANTA_AI_PROVIDER` | Unified analysis provider (`gemini` or `groq`) | `gemini` |
+| `GEMINI_API_KEY`, `GEMINI_MODEL` | Optional Gemini key and model | Unset key; `gemini-2.0-flash` model |
+| `GROQ_API_KEY`, `GROQ_MODEL` | Optional Groq key and model | Unset key; `llama-3.3-70b-versatile` model |
 | `VIRUSTOTAL_API_KEY`, `ABUSEIPDB_API_KEY` | Optional IP threat-intelligence providers | Unset |
 
 Compose explicitly passes its configured environment variables to the
@@ -208,6 +209,17 @@ buckets. Installing `requirements-ml.txt` enables IsolationForest; otherwise
 the robust median/MAD fallback is used. Late events stay in the log store but
 are not scored if their anomaly bucket has closed; an ingestion notice records
 this. Rule evidence arriving later removes affected buckets from the baseline.
+Automatic incident triage is off by default. To enable or disable it without
+reconfiguring files, send `PUT /api/live/config` with `{"ai_auto": true}` or
+`{"ai_auto": false}`. When enabled with a provider key, incident details and
+sample log evidence are sent to that external provider; review their data
+handling before enabling it. An in-flight request cannot be recalled by
+switching it off. Missing keys or provider failures produce a labelled
+rule-based fallback. The worker debounces for two seconds, limits analysis to
+six per minute, uses an eight-second socket timeout (not a total request
+deadline) and keeps at most 1,000 incidents queued.
+`python -m tools.try_provider --confirm-network` sends only
+synthetic demo data to the selected provider; use `--provider groq` for Groq.
 Stop monitoring before replacing
 the configuration. Only complete newline-terminated lines are processed;
 missing files are watched for creation. Live data uses a rolling analysis

@@ -208,12 +208,14 @@ def test_intelligence_api_merges_mocked_provider_results(client, monkeypatch):
 
 
 def test_ai_analysis_falls_back_when_provider_fails(monkeypatch):
-    monkeypatch.setattr(analyst, "GROQ_API_KEY", "test-key")
-    monkeypatch.setattr(analyst, "_groq_analyze", lambda _alert: (_ for _ in ()).throw(RuntimeError("offline")))
+    monkeypatch.setenv("SECVANTA_AI_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr("ai_engine.providers.GeminiProvider.analyze",
+                        lambda _self, _incident: (_ for _ in ()).throw(OSError("offline")))
 
     result = analyst.analyze_alert({
         "alert_type": "sql_injection", "source_ip": "192.0.2.80", "severity": "HIGH",
-        "description": "SQLi test",
+        "description": "SQLi test", "mitre_id": "T1190", "tactic": "Initial Access",
     })
 
     assert result["source"] == "rule_based"
@@ -223,13 +225,16 @@ def test_ai_analysis_falls_back_when_provider_fails(monkeypatch):
 
 
 def test_ai_analysis_accepts_mocked_provider_response(monkeypatch):
-    monkeypatch.setattr(analyst, "GROQ_API_KEY", "test-key")
-    monkeypatch.setattr(analyst, "_groq_analyze", lambda _alert: {
-        "summary": "Mock AI analysis", "risk": "LOW", "actions": ["Review"],
-        "confidence": "MEDIUM", "ioc_type": "IP", "source": "groq",
+    monkeypatch.setenv("SECVANTA_AI_PROVIDER", "groq")
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    monkeypatch.setattr("ai_engine.providers.GroqProvider.analyze", lambda _self, _incident: {
+        "summary": "Mock AI analysis", "impact": "LOW", "attack_interpretation": "Review",
+        "investigation_steps": ["Review"], "remediation_recommendations": [],
+        "mitre_suggestions": [], "confidence": "MEDIUM", "provider": "groq", "label": "Groq",
     })
 
-    result = analyst.analyze_alert({"alert_type": "port_scan", "source_ip": "192.0.2.81"})
+    result = analyst.analyze_alert({"alert_type": "port_scan", "source_ip": "192.0.2.81",
+                                    "mitre_id": "T1046"})
 
     assert result["source"] == "groq"
     assert result["summary"] == "Mock AI analysis"
