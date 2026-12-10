@@ -116,9 +116,22 @@ def extract_features(events, known_paths=()):
     return features
 
 
+def _hour_distance(first, second):
+    distance = abs(first - second)
+    return min(distance, 24 - distance)
+
+
+def _hour_median(values):
+    pivot = min(set(values), key=lambda hour: (
+        sum(_hour_distance(hour, value) for value in values), hour
+    ))
+    offsets = [(value - pivot + 12) % 24 - 12 for value in values]
+    return (pivot + median(offsets)) % 24
+
+
 def _baselines(history, features):
     return {
-        name: median(values)
+        name: (_hour_median(values) if name == "hour" else median(values))
         for name in _FEATURES
         if features[name] is not None
         and (values := [row[name] for row in history if row[name] is not None])
@@ -129,9 +142,10 @@ def _deviations(history, features, baselines):
     deviations = {}
     for name, baseline in baselines.items():
         values = [row[name] for row in history if row[name] is not None]
-        mad = median(abs(value - baseline) for value in values)
+        distance = _hour_distance if name == "hour" else lambda first, second: abs(first - second)
+        mad = median(distance(value, baseline) for value in values)
         scale = 1.4826 * mad if mad else max(1.0, abs(baseline) * 0.1)
-        deviations[name] = abs(features[name] - baseline) / scale
+        deviations[name] = distance(features[name], baseline) / scale
     return deviations
 
 

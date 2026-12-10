@@ -265,10 +265,28 @@ python tools/simulate_logs.py --file simulated.log --scenario ssh_bruteforce --r
 ```
 
 Scenarios are `normal`, `ssh_bruteforce`, `web_scan`, `sqli_probe`,
-`password_spray`, and `prompt_injection` (mixed Apache and SSH; use an `auto`
-source). `--rate` is lines per second; `--count 0` runs until
-interrupted. The seed fixes random choices, while timestamps use the current
-time. `normal` is intended to produce no alerts.
+`password_spray`, `prompt_injection`, and `low_and_slow` (use an `auto`
+source for mixed SSH/Apache traffic). `--rate` is lines per second; `--count 0`
+runs until interrupted. The seed fixes random choices, while timestamps use the
+current time. `normal` is intended to produce no alerts.
+
+`low_and_slow` sends one successful Apache request from `192.0.2.100` per
+configured Apache activity window plus one second, even if a faster rate is
+requested. Its new paths and 2,048-byte responses are unusual relative to the
+synthetic one-request, 123-byte baseline. To see the ML finding, first seed an
+Apache baseline for that IP in demo mode and keep live monitoring running until
+a later event closes the bucket. The scenario requires an Apache request
+threshold of at least two; incompatible settings or configured injection
+patterns are reported as errors. Use a dedicated test source: other traffic
+from the same IP can affect rule thresholds and the baseline.
+
+Run `python tools/evaluate_demo.py` to evaluate all scenarios, or add
+`--scenario low_and_slow` to select one. The script uses temporary isolated
+storage, seeds the evaluated entities, disables external lookups, and reports
+rule and ML detections, simulated event-time to first detection, and the number
+of ML alerts on normal traffic. The normal scenario uses different IPs, so
+each evaluated source/IP is seeded individually before it is scored. This is
+a synthetic demonstration, not an accuracy measurement or claim.
 
 The staged rotation demo uses `--scenario rotation_demo --seed 42 --pause 2`;
 add `--rotation-step 1` through `5` to run a single stage. Poll between
