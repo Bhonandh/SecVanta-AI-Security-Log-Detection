@@ -5,7 +5,7 @@ function configuredFiles(status) {
   return (status?.files || []).map(file => ({ path: file.path, source: file.source }));
 }
 
-export default function LiveSettings({ status, onSave, onToggle, busy, saving, error, onRetry }) {
+export default function LiveSettings({ status, mlStatus, aiStatus, onSave, onToggle, busy, saving, error, onRetry }) {
   const [files, setFiles] = useState(() => configuredFiles(status));
   const [dirty, setDirty] = useState(false);
   const [saved, setSaved] = useState(false);
@@ -74,9 +74,17 @@ export default function LiveSettings({ status, onSave, onToggle, busy, saving, e
       <p className="live-data-note">Paths are relative to the configured live log directory. The server validates every path and parser.</p>
     </form>}
     <section className="live-panel live-ai-config">
-      <header className="live-panel-heading"><div><p>PHASE 2</p><h2>ML and AI configuration</h2></div>
-        <span>Read-only · not available</span></header>
-      <p>Model provider, anomaly thresholds, and triage configuration will be shown here when Phase 2 data is available. No model settings are inferred or changed here.</p>
+      <header className="live-panel-heading"><div><p>MODEL CONFIGURATION</p><h2>ML and AI configuration</h2></div>
+        <span>Read-only</span></header>
+      {mlStatus && aiStatus ? <>
+        <p>Model: {mlStatus.model?.replaceAll('_', ' ') || 'Unavailable'} · Threshold: {mlStatus.threshold ?? '—'}
+          {' · '}Warm-up: {mlStatus.warmup_required ?? '—'} buckets per entity</p>
+        <p>Provider: {aiStatus.provider || 'Unavailable'} · {aiStatus.configured ? 'Configured' : 'Rule-based fallback'}
+          {' · '}Automatic triage: {aiStatus.ai_auto ? 'On' : 'Off'}</p>
+        <p>Debounce: {aiStatus.debounce_seconds ?? '—'}s · Limit: {aiStatus.max_per_minute ?? '—'}/min
+          {' · '}Queue cap: {aiStatus.max_queue ?? '—'} · Socket timeout: {aiStatus.socket_timeout_seconds ?? '—'}s</p>
+        {mlStatus.demo_seeded && <p>Demo: synthetic baseline loaded</p>}
+      </> : <p>Model and provider configuration unavailable.</p>}
     </section>
   </div>;
 }

@@ -11,7 +11,7 @@ function IngestionEvents({ events }) {
   </div>;
 }
 
-export default function Sources({ status, loading, error, onRetry, onNavigateSettings }) {
+export default function Sources({ status, mlStatus, loading, error, onRetry, onNavigateSettings }) {
   const files = status?.files || [];
   const events = status?.ingestion_events || [];
 
@@ -40,7 +40,6 @@ export default function Sources({ status, loading, error, onRetry, onNavigateSet
           <div><dt>Rotations</dt><dd>{file.rotations ?? 0}</dd></div>
           <div><dt>Truncations</dt><dd>{file.truncations ?? 0}</dd></div>
           <div><dt>Possible gap</dt><dd>{file.possible_gap ? 'Yes — review needed' : 'No recorded gap'}</dd></div>
-          <div><dt>Future-dated events</dt><dd>Phase 2 · not available</dd></div>
         </dl>
         {file.missing && <p className="live-source-warning" role="status">Configured file is not currently available.</p>}
         <IngestionEvents events={fileEvents} />
@@ -50,6 +49,7 @@ export default function Sources({ status, loading, error, onRetry, onNavigateSet
       <div className="live-empty-action"><button type="button" className="live-button" onClick={onNavigateSettings}>Configure sources</button></div>
     </section>}
     {status?.last_error && <div className="live-error" role="alert">{status.last_error}</div>}
+    <p className="live-data-note">Future-dated events across all sources: {mlStatus?.future_dated_events ?? 'unavailable'}</p>
     <p className="live-data-note">Showing the latest {events.length} ingestion events available from the live status service.</p>
   </div>;
 }

@@ -2169,3 +2169,55 @@
     animation: none;
   }
 }
+
+.live-app .live-phase-status {
+  margin: 16px 0;
+  padding: 20px;
+}
+
+.live-app .live-demo-seed {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 12px;
+}
+
+.live-app .live-demo-seed label {
+  display: grid;
+  gap: 4px;
+}
+
+.live-app .live-demo-seed input,
+.live-app .live-demo-seed select {
+  padding: 8px;
+  border: 1px solid var(--live-border);
+  border-radius: 8px;
+  color: var(--live-text);
+  background: var(--live-bg);
+}
+
+.live-ml-features ul {
+  padding-left: 20px;
+}
+
+.live-ml-features li,
+.live-app .live-anomaly-item {
+  margin: 12px 0;
+}
+
+.live-feature-bars {
+  display: grid;
+  gap: 3px;
+  max-width: 240px;
+  margin-top: 5px;
+}
+
+.live-feature-bars i {
+  height: 5px;
+  border-radius: 3px;
+  background: #B79CFF;
+}
+
+.live-feature-bars i.baseline {
+  background: #93A0B8;
+}

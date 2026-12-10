@@ -2,6 +2,7 @@ import { useState } from 'react';
 import SeverityBadge from './SeverityBadge.jsx';
 import { formatIntel } from './intel.js';
 import useDialogAccessibility from './useDialogAccessibility.js';
+import AnomalyFeatures from './AnomalyFeatures.jsx';
 
 const STATUSES = ['New', 'Open', 'Investigating', 'Resolved', 'False Positive'];
 const SEVERITIES = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'];
@@ -81,7 +82,8 @@ function AttackTimeline({ alerts }) {
 
 function EvidenceList({ alerts }) {
   const [showAll, setShowAll] = useState(false);
-  const evidence = alerts.flatMap(alert => (alert.evidence || []).map((entry, index) => ({
+  const evidence = alerts.flatMap(alert => (alert.evidence || []).filter(entry =>
+    typeof entry.raw_log === 'string' && entry.raw_log.length > 0).map((entry, index) => ({
     alert, entry, key: `${alert.id}-${entry.file_path || ''}-${entry.file_line_number || index}`,
   })));
   const visible = showAll ? evidence : evidence.slice(0, 5);
@@ -119,6 +121,8 @@ export default function IncidentDetail({
   onNote,
   onAnalyze,
   onReport,
+  aiAuto,
+  mlThreshold,
 }) {
   const dialogRef = useDialogAccessibility(onClose);
   const [lookupErrors, setLookupErrors] = useState({});
@@ -252,10 +256,10 @@ export default function IncidentDetail({
         {mlAlerts.length > 0 && <section className="live-detail-card" aria-labelledby="ml-explanation-title">
           <header className="live-detail-card-heading"><div><h3 id="ml-explanation-title">Why the ML model flagged this</h3></div></header>
           {mlAlerts.map((alert, index) => <div className="live-ml-explanation" key={alert.id || index}>
-            {alert.anomaly_score != null && <p>Anomaly score {alert.anomaly_score} · threshold {alert.threshold ?? 'not supplied'}</p>}
-            {Array.isArray(alert.contributing_features) && alert.contributing_features.map(feature =>
-              <p key={feature.name}>{feature.name}: {feature.value} · baseline {feature.baseline}</p>)}
-            {alert.anomaly_score == null && !alert.contributing_features?.length
+            {(alert.evidence || []).filter(entry => entry.score != null || entry.top_features?.length)
+              .map((entry, entryIndex) => <AnomalyFeatures key={entryIndex} score={entry.score}
+                features={entry.top_features || []} threshold={mlThreshold} />)}
+            {!(alert.evidence || []).some(entry => entry.score != null || entry.top_features?.length)
               && <p>Model explanation data is not available for this alert.</p>}
           </div>)}
         </section>}
@@ -266,6 +270,7 @@ export default function IncidentDetail({
           </h3><p>{savedAnalyses.length ? 'Analysis results' : 'No analysis is available for this incident.'}</p></div>
             {onAnalyze && <button type="button" className="live-button secondary" onClick={onAnalyze}>Analyze incident</button>}
           </header>
+          <p>Automatic triage: {aiAuto == null ? 'status unavailable' : aiAuto ? 'On' : 'Off'}</p>
           {savedAnalyses.map(item => {
             const result = item.result || item;
             const fallback = result.provider === 'fallback' || result.source === 'rule_based';

@@ -14,6 +14,19 @@ _drain_lock = threading.Lock()
 _core = AnomalyCore()
 
 
+def status():
+    result = _core.status()
+    with store._db() as conn:
+        result["demo_seeded"] = conn.execute(
+            "SELECT 1 FROM meta WHERE key='ml_demo_seeded'"
+        ).fetchone() is not None
+    return result
+
+
+def seed_baseline(source_ip, source):
+    _core.seed_baseline(source_ip, source=source)
+
+
 def rule_windows(alerts):
     windows = set()
     for alert in alerts:
@@ -40,6 +53,7 @@ def rule_windows(alerts):
 
 
 def _publish(batch_id, result):
+    store.save_live_ml_score(result)
     if not result["anomalous"]:
         return
     ip = result["source_ip"]

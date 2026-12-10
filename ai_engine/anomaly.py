@@ -21,6 +21,7 @@ from threading import RLock
 from database import store
 
 _SOURCES = {"ssh_login", "apache_access"}
+ALERT_THRESHOLD = 6
 _process_lock = RLock()
 _APACHE_BYTES = re.compile(r'^\S+\s+\S+\s+\S+\s+\[[^\]]+\]\s+"[^"]*"\s+\d{3}\s+(\d+|-)(?:\s|$)')
 _FEATURES = (
@@ -211,6 +212,7 @@ class AnomalyCore:
             "baseline_buckets": count, "tracked_entities": entities,
             "warmup_required": self.min_baseline, "warmup_progress": progress,
             "ready_entities": ready,
+            "threshold": ALERT_THRESHOLD,
             "watermark": _iso(state["watermark"]) if state and state["watermark"] is not None else None,
             "future_dated_events": state["future_events"] if state else 0,
         }
@@ -231,8 +233,8 @@ class AnomalyCore:
             forest_score = -float(model.decision_function(current)[0])
         # A forest cannot distinguish unseen values when a training feature is constant.
         forest_outlier = forest_score is not None and forest_score > 0 and robust_score >= 3
-        score = max(robust_score, 6 + forest_score) if forest_outlier else robust_score
-        return score, score >= 6, _explanations(features, baselines, deviations), forest_score
+        score = max(robust_score, ALERT_THRESHOLD + forest_score) if forest_outlier else robust_score
+        return score, score >= ALERT_THRESHOLD, _explanations(features, baselines, deviations), forest_score
 
     def process(self, events=(), *, rule_windows=(), skip_late=False,
                 retract_rules=False, on_staged=None, on_closed=None):
@@ -497,6 +499,12 @@ class AnomalyCore:
                        (SELECT source,source_ip FROM ml_entities ORDER BY last_bucket DESC,source,source_ip
                         LIMIT -1 OFFSET ?)""", (self.max_entities,)
                 )
+                if not conn.execute(
+                    "SELECT 1 FROM ml_baseline_buckets WHERE source=? AND source_ip=? AND synthetic=1",
+                    (source, source_ip),
+                ).fetchone():
+                    raise ValueError("No synthetic buckets could be seeded for this entity")
+                conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('ml_demo_seeded','1')")
 
 
 def _json_datetime(value):

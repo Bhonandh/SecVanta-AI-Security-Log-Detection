@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import SeverityBadge, { normalizeSeverity } from './SeverityBadge.jsx';
 import LiveSkeleton from './LiveSkeleton.jsx';
+import AnomalyFeatures from './AnomalyFeatures.jsx';
 
 function readDensity() {
   try {
@@ -66,12 +67,14 @@ function FeedRow({ item, dense, isNew, onOpenIncident }) {
         </div>}
       <code>{alert.source_ip || '—'}</code>
     </div>
+    {ml && evidence.map((entry, index) => <AnomalyFeatures key={index}
+      score={entry.score} features={entry.top_features || []} />)}
     <details className="live-feed-evidence">
       <summary>Evidence{evidence.length ? ` (${evidence.length})` : ''}</summary>
       {users.length > 0 && <p className="live-targeted-users">Targeted accounts: {users.join(', ')}</p>}
-      {evidence.length
+      {ml ? <p className="live-evidence-note">The anomaly feature breakdown is shown above.</p> : (evidence.length
         ? evidence.map((entry, index) => <Evidence key={`${entry.file_path || ''}-${entry.file_line_number || index}`} evidence={entry} />)
-        : <p className="live-evidence-note">No raw evidence was recorded for this alert.</p>}
+        : <p className="live-evidence-note">No raw evidence was recorded for this alert.</p>)}
     </details>
   </article>;
 }
@@ -99,7 +102,7 @@ export default function LiveFeed({
     if (severity && alertSeverity !== severity) return false;
     if (source !== 'all' && sourceType(item.alert) !== source) return false;
     if (ip && !String(item.alert.source_ip || '').toLowerCase().includes(ip.toLowerCase())) return false;
-    if (tactic && item.alert.tactic !== tactic) return false;
+    if (tactic === '__unmapped_ml' ? sourceType(item.alert) !== 'ml' : tactic && item.alert.tactic !== tactic) return false;
     return true;
   }).slice(0, 200);
 
@@ -115,7 +118,7 @@ export default function LiveFeed({
   return <div className="live-feed-page">
     <header className="live-page-header">
       <div><p className="live-eyebrow">DETECTION ENGINE</p><h1>Live Feed</h1>
-        <p>Live-session rule detections · up to 200 rows</p></div>
+        <p>Live-session detections · up to 200 rows</p></div>
       <div className="live-controls">
         {paused && newCount > 0 && <span className="live-new-count" role="status">{newCount} new</span>}
         <button type="button" className="live-button secondary" onClick={onTogglePause}>{paused ? 'Resume' : 'Pause'}</button>
@@ -134,6 +137,7 @@ export default function LiveFeed({
         <label>IP<input aria-label="Filter IP" value={ip} onChange={event => setIp(event.target.value)} placeholder="Filter by IP" /></label>
         <label>Tactic<select aria-label="Filter tactic" value={tactic} onChange={event => setTactic(event.target.value)}>
           <option value="">All tactics</option>
+          {items.some(item => sourceType(item.alert) === 'ml') && <option value="__unmapped_ml">Unmapped (ML)</option>}
           {tactics.map(value => <option key={value}>{value}</option>)}
         </select></label>
         <div className="live-density-switch" role="group" aria-label="Row density">

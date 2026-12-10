@@ -40,6 +40,8 @@ function App() {
   const [liveActionError, setLiveActionError] = useState('');
   const [failedLiveIncidentId, setFailedLiveIncidentId] = useState('');
   const [analysis, setAnalysis] = useState(null);
+  const [liveAiStatus, setLiveAiStatus] = useState(null);
+  const [liveMlStatus, setLiveMlStatus] = useState(null);
   const [statusFilter, setStatusFilter] = useState('');
   const [severityFilter, setSeverityFilter] = useState('');
   const [sourceFilter, setSourceFilter] = useState('');
@@ -273,8 +275,13 @@ function App() {
         ? openIncident(failedLiveIncidentId) : setLiveActionError('')}
       onModeChange={setMode}
       onSignOut={() => { setCredentials(null); setEventCounts(null); }}
+      onAiStatus={setLiveAiStatus}
+      onMlStatus={setLiveMlStatus}
+      selectedIncidentId={detail?.id}
+      onIncidentUpdate={setDetail}
     />}
     {detail && mode === 'live' && <LiveIncidentDetail incident={detail} analysis={analysis} apiFetch={apiFetch}
+      aiAuto={liveAiStatus?.ai_auto} mlThreshold={liveMlStatus?.threshold}
       error={detailError} onClose={() => { setDetail(null); setAnalysis(null); setDetailError(''); }}
       onStatus={changeIncidentStatus}
       onSeverity={severity => updateIncident({ severity })} onNote={submitNote} onAnalyze={runAnalysis} onReport={downloadReport} />}

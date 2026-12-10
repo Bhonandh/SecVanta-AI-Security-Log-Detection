@@ -38,15 +38,15 @@ from database import store
 from detections.engine import run_all
 from incidents.service import correlate_alerts
 from ai_engine.analyst import analyze_alert
-from ai_engine.providers import analyze_incident
-from ai_engine.triage import TriageWorker, enqueue as enqueue_triage
+from ai_engine.providers import analyze_incident, select_provider, DEFAULT_TIMEOUT
+from ai_engine.triage import TriageWorker, enqueue as enqueue_triage, DEBOUNCE_SECONDS, MAX_PER_MINUTE, MAX_QUEUE
 from intelligence import intel
 from intelligence.intel import check_ip
 from collectors.collector import SIM_MAP, parse_auth_log_text, parse_apache_access_log_text
 from collectors.structured import parse_structured_log_text
 from collectors.mixed import parse_mixed_log_text, StructuredFormats
 from live.service import LiveManager
-from live.anomaly import drain as drain_live_anomalies, rule_windows
+from live.anomaly import drain as drain_live_anomalies, rule_windows, status as ml_status, seed_baseline
 
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 MAX_UPLOAD_REQUEST_BYTES = MAX_UPLOAD_BYTES + 64 * 1024
@@ -283,6 +283,12 @@ class LiveConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
     files: list[LiveFile] | None = Field(default=None, max_length=32)
     ai_auto: bool | None = None
+
+
+class DemoBaseline(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source_ip: IPvAnyAddress
+    source: Literal["ssh_login", "apache_access"]
 
 
 _ANALYSIS_PARSERS = {
@@ -652,6 +658,48 @@ def live_series(minutes: int = Query(default=60, ge=1)):
     if minutes != 60:
         raise HTTPException(status_code=422, detail="minutes must be 60")
     return store.get_live_series()
+
+
+def _demo_mode_enabled():
+    return os.getenv("SECVANTA_DEMO_MODE", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _require_demo_mode():
+    if not _demo_mode_enabled():
+        raise HTTPException(status_code=403, detail="Demo mode is disabled")
+
+
+@api.get("/live/ml/status")
+def live_ml_status():
+    return {**ml_status(), "demo_mode": _demo_mode_enabled()}
+
+
+@api.get("/live/anomalies")
+def live_anomalies(since: int = Query(default=0, ge=0)):
+    items = store.get_live_anomalies(since)
+    return {"items": items, "next_id": items[-1]["id"] if items else since}
+
+
+@api.get("/live/ai/status")
+def live_ai_status(request: Request):
+    provider = select_provider()
+    return {
+        **store.get_live_ai_stats(),
+        "provider": provider.name, "model": provider.model, "configured": bool(provider.api_key),
+        "ai_auto": store.get_live_configuration()["ai_auto"],
+        "last_error": request.app.state.triage.last_error,
+        "debounce_seconds": DEBOUNCE_SECONDS, "max_per_minute": MAX_PER_MINUTE,
+        "max_queue": MAX_QUEUE, "socket_timeout_seconds": DEFAULT_TIMEOUT,
+    }
+
+
+@api.post("/live/ml/seed-baseline", dependencies=[Depends(_require_demo_mode)])
+def live_seed_baseline(body: DemoBaseline):
+    try:
+        seed_baseline(str(body.source_ip), body.source)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return ml_status()
 
 
 @api.post("/analysis", status_code=201)

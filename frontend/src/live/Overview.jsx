@@ -51,18 +51,20 @@ function MetricTile({ label, value, detail, values, change, tone }) {
   </article>;
 }
 
-function SeverityPanel({ alerts }) {
-  const counts = Object.fromEntries(SEVERITIES.map(severity => [
+function SeverityPanel({ alerts, breakdown }) {
+  const counts = breakdown?.severity || Object.fromEntries(SEVERITIES.map(severity => [
     severity,
     alerts.filter(item => item.alert.severity === severity).length,
   ]));
   const total = sum(Object.values(counts));
+  const rule = breakdown?.rule ?? alerts.filter(item => item.alert.detection_source !== 'ml').length;
+  const ml = breakdown?.ml ?? alerts.filter(item => item.alert.detection_source === 'ml').length;
 
   return <section className="live-panel" aria-labelledby="severity-title">
     <header className="live-panel-heading"><div><p>DETECTION BREAKDOWN</p><h2 id="severity-title">Alerts by severity</h2></div>
-      <span>{total} rule alerts · 60 min</span></header>
+      <span>{rule} rule alerts · 60 min</span></header>
     <div className="live-severity-stack" aria-label={`${total} alerts by severity`}>
-      {SEVERITIES.map(severity => counts[severity] > 0 && <span
+      {SEVERITIES.map(severity => (counts[severity] || 0) > 0 && <span
         key={severity}
         className={`severity-${severity.toLowerCase()}`}
         style={{ width: `${counts[severity] / Math.max(1, total) * 100}%` }}
@@ -72,20 +74,25 @@ function SeverityPanel({ alerts }) {
     <ul className="live-severity-list">
       {SEVERITIES.map(severity => <li key={severity}>
         <span className={`live-severity-icon severity-${severity.toLowerCase()}`} aria-hidden="true">{SEVERITY_GLYPHS[severity]}</span>
-        <span>{severity}</span><strong>{counts[severity]}</strong>
-        <small>{total ? `${Math.round(counts[severity] / total * 100)}%` : '0%'}</small>
+        <span>{severity}</span><strong>{counts[severity] || 0}</strong>
+        <small>{total ? `${Math.round((counts[severity] || 0) / total * 100)}%` : '0%'}</small>
       </li>)}
     </ul>
-    <footer className="live-panel-footer">Rule alerts {total} <span>ML anomalies 0</span></footer>
+    <footer className="live-panel-footer">Rule alerts {rule} <span>ML anomalies {ml}</span></footer>
   </section>;
 }
 
-function TacticStrip({ alerts, onFilter }) {
+function TacticStrip({ alerts, breakdown, onFilter }) {
   const counts = new Map();
-  for (const item of alerts) {
-    const tactic = item.alert.tactic?.trim();
-    if (tactic) counts.set(tactic.toLowerCase(), (counts.get(tactic.toLowerCase()) || 0) + 1);
+  if (breakdown?.tactics) {
+    for (const [tactic, count] of Object.entries(breakdown.tactics)) counts.set(tactic.toLowerCase(), count);
+  } else {
+    for (const item of alerts) {
+      const tactic = item.alert.tactic?.trim();
+      if (tactic) counts.set(tactic.toLowerCase(), (counts.get(tactic.toLowerCase()) || 0) + 1);
+    }
   }
+  const ml = breakdown?.ml ?? alerts.filter(item => item.alert.detection_source === 'ml').length;
   const max = Math.max(1, ...counts.values());
 
   return <section className="live-panel live-tactics" aria-labelledby="tactics-title">
@@ -105,6 +112,8 @@ function TacticStrip({ alerts, onFilter }) {
           <span>{tactic}</span><strong>{count}</strong>
         </button>;
       })}
+      {ml > 0 && <button type="button" className="live-tactic" onClick={() => onFilter('__unmapped_ml')}
+        aria-label={`Filter Live Feed by Unmapped (ML): ${ml} alerts`}><span>Unmapped (ML)</span><strong>{ml}</strong></button>}
     </div>
   </section>;
 }
@@ -138,6 +147,8 @@ export default function Overview({
   loading,
   error,
   onRetry,
+  mlStatus,
+  aiStatus,
 }) {
   const points = series?.points || [];
   const recent = recentAlerts(items, series?.anchor);
@@ -212,15 +223,24 @@ export default function Overview({
         tone={healthy ? 'teal' : 'amber'} />
     </section>
 
+    <section className="live-panel live-phase-status" aria-label="Model and triage status">
+      <p>Model: {mlStatus?.model?.replaceAll('_', ' ') ?? 'Unavailable'} · Warm-up: {mlStatus
+        ? `${mlStatus.ready_entities ?? 0}/${mlStatus.tracked_entities ?? 0} entities ready`
+        : 'Unavailable'}</p>
+      <p>Analysis: {aiStatus ? (aiStatus.configured ? `${aiStatus.provider} configured` : 'Rule-based fallback') : 'Unavailable'}</p>
+      {aiStatus?.configured && aiStatus.last_provider === 'fallback' && <p>Latest analysis: Rule-based fallback</p>}
+      {mlStatus?.demo_seeded && <p>Demo: synthetic baseline loaded</p>}
+    </section>
+
     <div className="live-overview-grid">
       <section className="live-panel live-chart-panel" aria-labelledby="event-rate-title">
         <header className="live-panel-heading"><div><p>TELEMETRY</p><h2 id="event-rate-title">Event rate</h2></div><span>Last 60 minutes</span></header>
         <EventRateChart points={points} />
       </section>
-      <SeverityPanel alerts={recent} />
+      <SeverityPanel alerts={recent} breakdown={series?.breakdown} />
     </div>
 
-    <TacticStrip alerts={recent} onFilter={tacticsHandler} />
+    <TacticStrip alerts={recent} breakdown={series?.breakdown} onFilter={tacticsHandler} />
 
     <div className="live-overview-grid">
       <section className="live-panel" aria-labelledby="feed-preview-title">

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import IpIntelDialog from './IpIntelDialog.jsx';
 import LiveSkeleton from './LiveSkeleton.jsx';
+import AnomalyFeatures from './AnomalyFeatures.jsx';
 
 function EntityList({ title, items, onSelectIp }) {
   return <section className="live-panel" aria-label={title}>
@@ -8,9 +9,12 @@ function EntityList({ title, items, onSelectIp }) {
       <span>{items.length} values</span></header>
     {items.length ? <ol className="live-top-entity-list">{items.map(item => <li key={item.value}>
       {onSelectIp
-        ? <button type="button" className="live-top-entity-ip" onClick={() => onSelectIp(item.value)}>
+        ? <div><button type="button" className="live-top-entity-ip" onClick={() => onSelectIp(item.value)}>
           <code>{item.value}</code><span>{item.count} events</span><b>Intel</b>
-        </button>
+        </button>{item.latest_score?.score != null ? <details><summary>Latest anomaly score · {item.latest_score.score}</summary>
+          <p>{item.latest_score.source} · {item.latest_score.timestamp}</p>
+          <AnomalyFeatures score={item.latest_score.score} features={item.latest_score.top_features || []} />
+        </details> : <small>{item.latest_score ? 'Latest bucket not scored: warming up' : 'No scored bucket recorded'}</small>}</div>
         : <><code>{item.value}</code><span>{item.count} events</span></>}
     </li>)}</ol> : <p className="live-empty">No {title.toLowerCase()} observed in this window yet.</p>}
   </section>;

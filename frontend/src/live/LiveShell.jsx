@@ -7,7 +7,7 @@ const VIEWS = [
   { id: 'live-incidents', label: 'Incidents', icon: '▣' },
   { id: 'live-sources', label: 'Sources', icon: '▤' },
   { id: 'live-entities', label: 'Top Entities', icon: '◎' },
-  { id: 'live-ai', label: 'AI & Anomalies', icon: '✳', phase: true },
+  { id: 'live-ai', label: 'AI & Anomalies', icon: '✳' },
   { id: 'live-settings', label: 'Settings', icon: '⚙' },
 ];
 
@@ -31,6 +31,7 @@ export default function LiveShell({
   status,
   feedCount = 0,
   incidentCount = 0,
+  model,
   onModeChange,
   onSignOut,
   children,
@@ -81,7 +82,7 @@ export default function LiveShell({
             {VIEWS.map(item => {
               const badge = item.id === 'live-feed' && feedCount > 0 ? feedCount
                 : item.id === 'live-incidents' && incidentCount > 0 ? incidentCount
-                  : item.phase ? 'Phase 2' : null;
+                  : item.id === 'live-ai' ? (model?.replaceAll('_', ' ') || null) : null;
               return <a
                 className="live-nav-item"
                 href={`#${item.id}`}

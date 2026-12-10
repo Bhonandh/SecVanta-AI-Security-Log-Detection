@@ -10,6 +10,7 @@ import AiPlaceholder from './live/AiPlaceholder.jsx';
 import './live.css';
 
 const MAX_FEED_ITEMS = 200;
+const noop = () => {};
 
 export default function LiveMonitoring({
   apiFetch,
@@ -18,6 +19,10 @@ export default function LiveMonitoring({
   onRetryExternalError = () => {},
   onModeChange = () => {},
   onSignOut = () => {},
+  onAiStatus = noop,
+  onMlStatus = noop,
+  selectedIncidentId,
+  onIncidentUpdate = noop,
 }) {
   const [status, setStatus] = useState(null);
   const [items, setItems] = useState([]);
@@ -28,6 +33,11 @@ export default function LiveMonitoring({
   const [newIds, setNewIds] = useState([]);
   const [series, setSeries] = useState(null);
   const [entities, setEntities] = useState(null);
+  const [mlStatus, setMlStatus] = useState(null);
+  const [aiStatus, setAiStatus] = useState(null);
+  const [anomalies, setAnomalies] = useState([]);
+  const [anomaliesAvailable, setAnomaliesAvailable] = useState(false);
+  const [phaseError, setPhaseError] = useState('');
   const [entityMinutes, setEntityMinutes] = useState(5);
   const [observations, setObservations] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -38,6 +48,7 @@ export default function LiveMonitoring({
   const [paused, setPaused] = useState(false);
   const [refreshToken, setRefreshToken] = useState(0);
   const cursor = useRef(0);
+  const anomalyCursor = useRef(0);
   const pendingItems = useRef([]);
   const highlightTimers = useRef(new Set());
   const pausedRef = useRef(paused);
@@ -59,12 +70,18 @@ export default function LiveMonitoring({
     let timer;
     async function poll() {
       try {
-        const [statusResponse, feedResponse, seriesResponse, entitiesResponse, incidentsResponse, liveIncidentsResponse] = await Promise.all([
+        const [statusResponse, feedResponse, seriesResponse, entitiesResponse, incidentsResponse, liveIncidentsResponse, phaseResults, detailResponse] = await Promise.all([
           apiFetch('/live/status'), apiFetch(`/live/feed?since=${cursor.current}`),
           apiFetch('/live/series?minutes=60'),
           apiFetch(`/live/entities?minutes=${entityMinutes}`),
           apiFetch('/incidents?limit=200'),
           apiFetch('/live/incidents?limit=1000'),
+          Promise.allSettled([
+            apiFetch('/live/ml/status').then(response => response.json()),
+            apiFetch('/live/ai/status').then(response => response.json()),
+            apiFetch(`/live/anomalies?since=${anomalyCursor.current}`).then(response => response.json()),
+          ]),
+          selectedIncidentId ? apiFetch(`/incidents/${encodeURIComponent(selectedIncidentId)}`) : Promise.resolve(null),
         ]);
         const [nextStatus, feed, nextSeries, nextEntities, nextIncidents, nextLiveIncidents] = await Promise.all([
           statusResponse.json(), feedResponse.json(), seriesResponse.json(),
@@ -87,6 +104,37 @@ export default function LiveMonitoring({
         setEntities(nextEntities);
         setIncidents(Array.isArray(nextIncidents) ? nextIncidents : []);
         setLiveIncidents(Array.isArray(nextLiveIncidents) ? nextLiveIncidents : []);
+        const [nextMl, nextAi, nextAnomalies] = phaseResults;
+        if (nextMl.status === 'fulfilled') {
+          setMlStatus(nextMl.value);
+          onMlStatus(nextMl.value);
+        } else {
+          setMlStatus(null);
+          onMlStatus(null);
+        }
+        if (nextAi.status === 'fulfilled') {
+          setAiStatus(nextAi.value);
+          onAiStatus(nextAi.value);
+        } else {
+          setAiStatus(null);
+          onAiStatus(null);
+        }
+        if (nextAnomalies.status === 'fulfilled') {
+          setAnomaliesAvailable(true);
+          const next = nextAnomalies.value;
+          anomalyCursor.current = next.next_id ?? anomalyCursor.current;
+          if (Array.isArray(next.items) && next.items.length) {
+            setAnomalies(previous => [...next.items.slice().reverse(), ...previous].slice(0, MAX_FEED_ITEMS));
+          }
+        } else {
+          setAnomaliesAvailable(false);
+        }
+        const failure = phaseResults.find(result => result.status === 'rejected');
+        setPhaseError(failure ? `Model data unavailable: ${failure.reason?.message || 'request failed'}` : '');
+        if (detailResponse) {
+          const detail = await detailResponse.json();
+          if (active) onIncidentUpdate(detail);
+        }
         setObservations(previous => [...previous, {
           at: Date.now(),
           lag: Number(nextStatus.lag_bytes) || 0,
@@ -106,7 +154,7 @@ export default function LiveMonitoring({
     }
     poll();
     return () => { active = false; window.clearTimeout(timer); };
-  }, [apiFetch, entityMinutes, refreshToken]);
+  }, [apiFetch, entityMinutes, refreshToken, selectedIncidentId, onAiStatus, onMlStatus, onIncidentUpdate]);
 
   useEffect(() => {
     if (paused || !pendingItems.current.length) return;
@@ -167,6 +215,39 @@ export default function LiveMonitoring({
     }
   }
 
+  async function toggleAuto(ai_auto) {
+    setConfigBusy(true);
+    setActionError('');
+    try {
+      const response = await apiFetch('/live/config', { method: 'PUT', body: JSON.stringify({ ai_auto }) });
+      const result = await response.json();
+      setAiStatus(previous => previous ? { ...previous, ai_auto: result.ai_auto } : previous);
+      onAiStatus(previous => previous ? { ...previous, ai_auto: result.ai_auto } : previous);
+      setRefreshToken(value => value + 1);
+      actionRetry.current = null;
+    } catch (e) {
+      setActionError(e.message);
+      actionRetry.current = () => toggleAuto(ai_auto);
+    } finally {
+      setConfigBusy(false);
+    }
+  }
+
+  async function seedBaseline(body) {
+    setConfigBusy(true);
+    setActionError('');
+    try {
+      await apiFetch('/live/ml/seed-baseline', { method: 'POST', body: JSON.stringify(body) });
+      setRefreshToken(value => value + 1);
+      actionRetry.current = null;
+    } catch (e) {
+      setActionError(e.message);
+      actionRetry.current = () => seedBaseline(body);
+    } finally {
+      setConfigBusy(false);
+    }
+  }
+
   async function exportIncidents(format, scope, incidentStatus) {
     const params = new URLSearchParams();
     if (scope === 'live') params.set('scope', 'live');
@@ -194,10 +275,10 @@ export default function LiveMonitoring({
 
   const incidentCount = incidents.filter(incident =>
     !['Resolved', 'False Positive'].includes(incident.status)).length;
-  const visibleError = actionError || error || externalError;
+  const visibleError = actionError || error || phaseError || externalError;
   const retry = () => {
     if (actionError && actionRetry.current) actionRetry.current();
-    else if (error) setRefreshToken(value => value + 1);
+    else if (error || phaseError) setRefreshToken(value => value + 1);
     else onRetryExternalError();
   };
 
@@ -205,6 +286,7 @@ export default function LiveMonitoring({
     status={status}
     feedCount={newCount}
     incidentCount={incidentCount}
+    model={mlStatus?.model}
     onModeChange={onModeChange}
     onSignOut={onSignOut}
   >
@@ -226,6 +308,8 @@ export default function LiveMonitoring({
       loading={loading}
       error={visibleError}
       onRetry={retry}
+      mlStatus={mlStatus}
+      aiStatus={aiStatus}
     /> : view === 'live-feed' ? <LiveFeed
       items={items}
       paused={paused}
@@ -252,6 +336,7 @@ export default function LiveMonitoring({
       error={visibleError}
       onRetry={retry}
       onNavigateSettings={() => { window.location.hash = '#live-settings'; }}
+      mlStatus={mlStatus}
     /> : view === 'live-entities' ? <TopEntities
       entities={entities}
       minutes={entityMinutes}
@@ -268,6 +353,11 @@ export default function LiveMonitoring({
       saving={configBusy}
       error={visibleError}
       onRetry={retry}
-    /> : <AiPlaceholder />}
+      mlStatus={mlStatus}
+      aiStatus={aiStatus}
+    /> : <AiPlaceholder mlStatus={mlStatus} aiStatus={aiStatus} anomalies={anomalies}
+      anomaliesAvailable={anomaliesAvailable} loading={loading}
+      error={visibleError} onRetry={retry} onToggleAuto={toggleAuto} onSeed={seedBaseline}
+      busy={configBusy} onOpenIncident={openIncident} />}
   </LiveShell>;
 }

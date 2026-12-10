@@ -153,6 +153,12 @@ CREATE TABLE IF NOT EXISTS ml_entities (
     source TEXT NOT NULL, source_ip TEXT NOT NULL, last_bucket INTEGER NOT NULL,
     paths_json TEXT NOT NULL DEFAULT '[]', PRIMARY KEY (source, source_ip)
 );
+CREATE TABLE IF NOT EXISTS ml_entity_scores (
+    source TEXT NOT NULL, source_ip TEXT NOT NULL, bucket_start TEXT NOT NULL,
+    score REAL, top_features_json TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY (source, source_ip),
+    FOREIGN KEY (source, source_ip) REFERENCES ml_entities(source, source_ip) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS ml_baseline_buckets (
     source TEXT NOT NULL, source_ip TEXT NOT NULL, bucket_start INTEGER NOT NULL,
     features_json TEXT NOT NULL, synthetic INTEGER NOT NULL DEFAULT 0, paths_json TEXT,
@@ -551,10 +557,22 @@ def get_live_entities(minutes):
         start, anchor = _live_window(conn, minutes)
         if anchor is None:
             return {'minutes': minutes, 'anchor': None, 'ips': [], 'users': [], 'paths': []}
+        ips = _top_live_entities(conn, 'source_ip', start, anchor)
+        for item in ips:
+            row = conn.execute(
+                '''SELECT source,bucket_start,score,top_features_json FROM ml_entity_scores
+                   WHERE source_ip=? ORDER BY bucket_start DESC,source LIMIT 1''',
+                (item['value'],),
+            ).fetchone()
+            if row:
+                item['latest_score'] = {
+                    'source': row['source'], 'timestamp': row['bucket_start'],
+                    'score': row['score'], 'top_features': _json(row['top_features_json'], []),
+                }
         return {
             'minutes': minutes,
             'anchor': anchor,
-            'ips': _top_live_entities(conn, 'source_ip', start, anchor),
+            'ips': ips,
             'users': _top_live_entities(conn, 'username', start, anchor),
             'paths': _top_live_entities(conn, 'path', start, anchor),
         }
@@ -606,7 +624,21 @@ def get_live_series():
                 'lines': line_counts.get(minute, 0),
                 'alerts': alert_counts.get(minute, 0),
             })
-        return {'minutes': minutes, 'anchor': anchor, 'points': points}
+        breakdown = {'rule': 0, 'ml': 0, 'severity': {}, 'tactics': {}}
+        rows = conn.execute(
+            '''SELECT a.detection_source,a.severity,a.tactic,COUNT(*) AS count
+               FROM live_session s JOIN analysis_alerts ba ON ba.batch_id=s.batch_id
+               JOIN alerts a ON a.id=ba.alert_id
+               WHERE s.singleton=1 AND COALESCE(a.event_timestamp,a.timestamp)>=?
+               AND COALESCE(a.event_timestamp,a.timestamp)<=?
+               GROUP BY a.detection_source,a.severity,a.tactic''', (start, anchor)
+        )
+        for row in rows:
+            breakdown[row['detection_source']] += row['count']
+            breakdown['severity'][row['severity']] = breakdown['severity'].get(row['severity'], 0) + row['count']
+            if row['detection_source'] == 'rule' and row['tactic']:
+                breakdown['tactics'][row['tactic']] = breakdown['tactics'].get(row['tactic'], 0) + row['count']
+        return {'minutes': minutes, 'anchor': anchor, 'points': points, 'breakdown': breakdown}
 
 
 def add_alert(alert_type, severity, source_ip, description, mitre_id, mitre_technique,
@@ -819,6 +851,59 @@ def get_live_feed(since=0, limit=100):
     return [{'id': alert['id'], 'alert': alert,
              'incident': get_incident(alert['incident_id'], include_details=False) if alert['incident_id'] else None}
             for alert in alerts]
+
+
+def get_live_anomalies(since=0, limit=100):
+    with _db() as conn:
+        rows = conn.execute(
+            '''SELECT a.*,ia.incident_id FROM live_session s
+               JOIN analysis_alerts ba ON ba.batch_id=s.batch_id
+               JOIN alerts a ON a.id=ba.alert_id
+               LEFT JOIN incident_alerts ia ON ia.alert_id=a.id
+               WHERE s.singleton=1 AND a.detection_source='ml' AND a.id>?
+               ORDER BY a.id LIMIT ?''', (since, limit)
+        ).fetchall()
+        alerts = [_alert_dict(row) for row in rows]
+    items = []
+    for alert in alerts:
+        evidence = alert['evidence'][0] if alert['evidence'] else {}
+        items.append({
+            'id': alert['id'], 'incident_id': alert['incident_id'], 'source_ip': alert['source_ip'],
+            'source': evidence.get('event_type'), 'timestamp': alert['event_timestamp'] or alert['timestamp'],
+            'score': evidence.get('score'), 'top_features': evidence.get('top_features', []),
+        })
+    return items
+
+
+def save_live_ml_score(result):
+    with _db() as conn:
+        conn.execute(
+            '''INSERT INTO ml_entity_scores(source,source_ip,bucket_start,score,top_features_json)
+               SELECT ?,?,?,?,? WHERE EXISTS
+                 (SELECT 1 FROM ml_entities WHERE source=? AND source_ip=?)
+               ON CONFLICT(source,source_ip) DO UPDATE SET
+               bucket_start=excluded.bucket_start,score=excluded.score,top_features_json=excluded.top_features_json
+               WHERE excluded.bucket_start>=ml_entity_scores.bucket_start''',
+            (result['source'], result['source_ip'], result['bucket_start'], result['score'],
+             json.dumps(result['top_features']), result['source'], result['source_ip']),
+        )
+
+
+def get_live_ai_stats():
+    with _db() as conn:
+        queue = conn.execute('SELECT COUNT(*) FROM ai_triage_jobs').fetchone()[0]
+        analyses = conn.execute(
+            '''SELECT MAX(created_at) AS last_analysis,
+                      SUM(CASE WHEN created_at>=datetime(?, '-1 hour') AND created_at<=? THEN 1 ELSE 0 END) AS last_hour,
+                      SUM(CASE WHEN provider='fallback' THEN 1 ELSE 0 END) AS fallbacks
+               FROM ai_analyses''', (now_ts(), now_ts())
+        ).fetchone()
+        latest = conn.execute(
+            'SELECT provider FROM ai_analyses ORDER BY created_at DESC,id DESC LIMIT 1'
+        ).fetchone()
+        return {'queue_depth': queue, 'last_analysis_time': analyses['last_analysis'],
+                'analyses_last_hour': analyses['last_hour'] or 0, 'fallback_count': analyses['fallbacks'] or 0,
+                'last_provider': latest['provider'] if latest else None}
 
 
 def get_live_incidents(limit=1000):

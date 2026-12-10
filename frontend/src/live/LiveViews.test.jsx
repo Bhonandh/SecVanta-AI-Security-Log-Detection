@@ -81,14 +81,15 @@ it('saves validated live-source inputs without exposing AI settings as editable'
 
   expect(onSave).toHaveBeenCalledWith([{ path: 'logs/auth.log', source: 'ssh' }]);
   expect(await screen.findByText('Configuration saved.')).toBeTruthy();
-  expect(screen.getByText('Model provider, anomaly thresholds, and triage configuration will be shown here when Phase 2 data is available. No model settings are inferred or changed here.')).toBeTruthy();
+  expect(screen.getByText('Model and provider configuration unavailable.')).toBeTruthy();
+  expect(screen.getByText('Read-only')).toBeTruthy();
 });
 
-it('describes planned model panels without fabricated outputs', () => {
+it('shows unavailable and empty model states without fabricated outputs', () => {
   render(<AiPlaceholder />);
-  expect(screen.getByText('Coming in Phase 2')).toBeTruthy();
-  expect(screen.getByText(/No sample scores, anomalies, or AI-generated recommendations/)).toBeTruthy();
-  expect(screen.getByText('Baseline comparison')).toBeTruthy();
+  expect(screen.getByText('Model status unavailable.')).toBeTruthy();
+  expect(screen.getByText('Triage status unavailable.')).toBeTruthy();
+  expect(screen.getByText('No ML anomalies recorded in this live session.')).toBeTruthy();
   expect(screen.queryByText(/anomaly score: \d+/i)).toBeNull();
 });
 
