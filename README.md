@@ -88,6 +88,17 @@ Open [http://127.0.0.1:8000](http://127.0.0.1:8000) and sign in with
 paste or upload logs, or **Live Monitoring** to follow configured files.
 The application serves the built frontend; rebuild it after frontend changes.
 
+For isolated local development only, `admin` is accepted when the environment
+is explicitly set to `development`:
+
+```bash
+SENTINEL_ENV=development SENTINEL_PASSWORD=admin python app.py
+```
+
+HTTP Basic Authentication remains enabled. Do not set `SENTINEL_ENV=development`
+on a production instance; production continues to require a password of at
+least 12 characters.
+
 ### Docker Compose
 
 With Docker and Compose installed, create `.env` from `.env.example` if it
@@ -103,6 +114,19 @@ data and live logs in separate named volumes. `docker compose down` stops the
 service without removing those volumes. The container uses one application
 worker and listens on all container interfaces; restrict host access as needed.
 
+For local Docker testing only, override the environment from `.env` and bind
+the published port to loopback:
+
+```bash
+SENTINEL_ENV=development SENTINEL_PASSWORD=admin SENTINEL_BIND_ADDRESS=127.0.0.1 \
+  docker compose up --build -d
+```
+
+This keeps the `admin` password off external interfaces. Do not use this command
+for production. Production defaults to `SENTINEL_ENV=production` and requires
+at least 12 password characters; set `SENTINEL_BIND_ADDRESS` to the intended
+host interface when deploying.
+
 ### Configuration
 
 The application loads `.env` at startup. Existing environment variables take
@@ -110,8 +134,10 @@ precedence. Restart the application after changing configuration.
 
 | Variable | Purpose | Default |
 | :--- | :--- | :--- |
+| `SENTINEL_ENV` | Authentication policy; only local development accepts the exact password `admin` | `production` |
+| `SENTINEL_BIND_ADDRESS` | Host interface for the Docker-published port | `0.0.0.0` |
 | `SENTINEL_USERNAME` | HTTP Basic authentication username | `admin` |
-| `SENTINEL_PASSWORD` | Authentication password; minimum 12 characters | Unset; protected endpoints return 503 |
+| `SENTINEL_PASSWORD` | Authentication password; at least 12 characters except for exact `admin` in development | Unset; protected endpoints return 503 |
 | `SENTINEL_SQLITE_FILE` | SQLite database path | `data/sentinel.db` |
 | `SECVANTA_LIVE_LOG_DIR` | Existing allowlisted directory for live files | Unset |
 | `SENTINEL_HOST`, `SENTINEL_PORT` | Listener used by `python app.py` | `127.0.0.1`, `8000` |
@@ -532,8 +558,9 @@ straightforward way to exercise the complete application locally.
 
 ## Troubleshooting
 
-* **Login or API returns 503:** set `SENTINEL_PASSWORD` to at least 12
-  characters and restart the application.
+* **Login or API returns 503:** in production, set `SENTINEL_PASSWORD` to at
+  least 12 characters; local testing may explicitly use `SENTINEL_ENV=development`
+  with `SENTINEL_PASSWORD=admin`.
 * **Frontend is not built:** run `npm --prefix frontend ci` followed by
   `npm --prefix frontend run build`, then reload the page.
 * **Live monitoring will not start:** create the configured live directory,

@@ -126,8 +126,14 @@ def _auth_rate_limited(key):
 
 
 def require_auth(request: Request, credentials: HTTPBasicCredentials | None = Depends(security)):
-    if len(settings.auth_password) < 12:
-        raise HTTPException(status_code=503, detail="Set SENTINEL_PASSWORD before using protected endpoints")
+    local_development_password = (
+        settings.environment == "development" and settings.auth_password == "admin"
+    )
+    if len(settings.auth_password) < 12 and not local_development_password:
+        raise HTTPException(
+            status_code=503,
+            detail="Set SENTINEL_PASSWORD to at least 12 characters; admin is local-development only",
+        )
     ip = request.client.host if request.client else "unknown"
     username = credentials.username if credentials else ""
     key = (ip, username)

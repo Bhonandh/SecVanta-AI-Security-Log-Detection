@@ -41,6 +41,7 @@ class Settings:
     dhcp_lease_min_seconds: int
     dhcp_lease_max_seconds: int
     incident_correlation_window: int
+    environment: str
     auth_username: str
     auth_password: str
 
@@ -87,6 +88,7 @@ def load_settings() -> Settings:
         dhcp_lease_min_seconds=int(os.getenv("SENTINEL_DHCP_LEASE_MIN_SECONDS", "60")),
         dhcp_lease_max_seconds=int(os.getenv("SENTINEL_DHCP_LEASE_MAX_SECONDS", "2592000")),
         incident_correlation_window=int(os.getenv("SENTINEL_INCIDENT_CORRELATION_WINDOW", "60")),
+        environment=os.getenv("SENTINEL_ENV", "production").lower(),
         auth_username=os.getenv("SENTINEL_USERNAME", "admin"),
         auth_password=os.getenv("SENTINEL_PASSWORD", ""),
     )

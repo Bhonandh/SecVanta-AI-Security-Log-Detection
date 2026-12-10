@@ -196,7 +196,10 @@ def test_demo_workflow_uses_real_parsers_and_creates_findings(client):
 
 
 def test_basic_auth_and_origin_protection(isolated_store, monkeypatch):
-    monkeypatch.setattr("app.settings", replace(settings, auth_username="analyst", auth_password="short"))
+    monkeypatch.setattr(
+        "app.settings",
+        replace(settings, auth_username="analyst", auth_password="short", environment="production"),
+    )
     app.dependency_overrides.clear()
     with TestClient(app) as short_password_client:
         assert short_password_client.get("/api/stats", auth=("analyst", "short")).status_code == 503
@@ -218,6 +221,34 @@ def test_basic_auth_and_origin_protection(isolated_store, monkeypatch):
             auth=("analyst", "long-test-password"), headers={"Origin": "https://codespaces.app"},
         )
         assert allowed.status_code == 200
+    app.dependency_overrides.clear()
+
+
+def test_admin_password_is_local_development_only(isolated_store, monkeypatch):
+    monkeypatch.setattr("app._auth_failures", {})
+    monkeypatch.setattr(
+        "app.settings",
+        replace(settings, auth_username="analyst", auth_password="admin", environment="production"),
+    )
+    app.dependency_overrides.clear()
+    with TestClient(app) as production_client:
+        assert production_client.get("/api/stats", auth=("analyst", "admin")).status_code == 503
+
+    monkeypatch.setattr(
+        "app.settings",
+        replace(settings, auth_username="analyst", auth_password="short", environment="development"),
+    )
+    with TestClient(app) as short_development_client:
+        assert short_development_client.get("/api/stats", auth=("analyst", "short")).status_code == 503
+
+    monkeypatch.setattr(
+        "app.settings",
+        replace(settings, auth_username="analyst", auth_password="admin", environment="development"),
+    )
+    with TestClient(app) as development_client:
+        assert development_client.get("/api/stats").status_code == 401
+        assert development_client.get("/api/stats", auth=("analyst", "wrong-password")).status_code == 401
+        assert development_client.get("/api/stats", auth=("analyst", "admin")).status_code == 200
     app.dependency_overrides.clear()
 
 

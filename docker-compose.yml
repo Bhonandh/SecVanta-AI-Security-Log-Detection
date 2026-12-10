@@ -2,10 +2,11 @@ services:
   sentinelai:
     build: .
     ports:
-      - "8000:8000"
+      - "${SENTINEL_BIND_ADDRESS:-0.0.0.0}:8000:8000"
     environment:
       SENTINEL_SQLITE_FILE: /app/data/sentinel.db
       SECVANTA_LIVE_LOG_DIR: /app/live-logs
+      SENTINEL_ENV: ${SENTINEL_ENV:-production}
       SENTINEL_USERNAME: ${SENTINEL_USERNAME:-admin}
       SENTINEL_PASSWORD: ${SENTINEL_PASSWORD:?Set SENTINEL_PASSWORD in .env}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
