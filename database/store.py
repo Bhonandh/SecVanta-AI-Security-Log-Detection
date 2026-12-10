@@ -133,6 +133,30 @@ CREATE TABLE IF NOT EXISTS intel_cache (
     ip_address TEXT PRIMARY KEY, fetched_at TEXT NOT NULL,
     result_json TEXT NOT NULL, provenance_json TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS ml_state (
+    singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+    watermark INTEGER, future_events INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS ml_entities (
+    source TEXT NOT NULL, source_ip TEXT NOT NULL, last_bucket INTEGER NOT NULL,
+    paths_json TEXT NOT NULL DEFAULT '[]', PRIMARY KEY (source, source_ip)
+);
+CREATE TABLE IF NOT EXISTS ml_baseline_buckets (
+    source TEXT NOT NULL, source_ip TEXT NOT NULL, bucket_start INTEGER NOT NULL,
+    features_json TEXT NOT NULL, synthetic INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (source, source_ip, bucket_start),
+    FOREIGN KEY (source, source_ip) REFERENCES ml_entities(source, source_ip) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS ml_pending_events (
+    id INTEGER PRIMARY KEY, source TEXT NOT NULL, source_ip TEXT NOT NULL,
+    timestamp INTEGER NOT NULL, bucket_start INTEGER NOT NULL, event_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_ml_pending_bucket ON ml_pending_events(bucket_start, source, source_ip);
+CREATE INDEX IF NOT EXISTS ix_ml_pending_time ON ml_pending_events(timestamp);
+CREATE TABLE IF NOT EXISTS ml_rule_windows (
+    source_ip TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL,
+    PRIMARY KEY (source_ip, start, end)
+);
 """
 
 
