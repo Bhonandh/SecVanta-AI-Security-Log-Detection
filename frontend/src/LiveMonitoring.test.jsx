@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import React from 'react';
-import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
 import App from './App.jsx';
@@ -35,6 +35,7 @@ async function login() {
 afterEach(() => {
   cleanup();
   localStorage.clear();
+  window.history.replaceState(null, '', '/');
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.useRealTimers();
@@ -73,43 +74,54 @@ it('shows loading, empty and error states', async () => {
     ? new Promise(resolve => { resolveStatus = resolve; })
     : Promise.resolve({ json: async () => ({ items: [], next_id: 0 }) }));
   const { unmount } = render(<LiveMonitoring apiFetch={apiFetch} openIncident={vi.fn()} />);
-  expect(screen.getByText('Loading live monitoring…')).toBeTruthy();
+  expect(screen.getByLabelText('Loading live data')).toBeTruthy();
   resolveStatus({ json: async () => status });
-  expect(await screen.findByText('No live findings or incidents yet.')).toBeTruthy();
-  expect(screen.getByText('No files configured. Configure files through the live API.')).toBeTruthy();
+  expect(await screen.findByRole('heading', { name: 'Live status' })).toBeTruthy();
+  expect((await screen.findAllByText('Waiting for logs - run the simulator or point a source at a file.')).length).toBeGreaterThan(0);
   unmount();
   render(<LiveMonitoring apiFetch={() => Promise.reject(new Error('Offline'))} openIncident={vi.fn()} />);
   expect((await screen.findByRole('alert')).textContent).toContain('Offline');
 });
 
-it('polls new findings and incidents without interaction', async () => {
+it('polls live metrics and detections without interaction', async () => {
   vi.useFakeTimers();
-  let calls = 0;
+  let feedCalls = 0;
   const alert = { id: 1, incident_id: 'INC-1', alert_type: 'brute_force', severity: 'HIGH',
     source_ip: '192.0.2.1', timestamp: '2024-01-01', mitre_id: 'T1110', description: 'SSH failures',
     evidence: [{ file_path: 'auth.log.1', file_line_number: 3, raw_log: 'failed login' }] };
   const incident = { id: 'INC-1', title: 'Brute force activity', severity: 'HIGH', risk_score: 60,
-    status: 'New', updated_at: '2024-01-01', entities: { ips: ['192.0.2.1'] }, mitre: [['T1110', 'Brute Force', 'Credential Access']] };
+    status: 'New', created_at: '2024-01-01', updated_at: '2024-01-01',
+    entities: { ips: ['192.0.2.1'] }, mitre: [['T1110', 'Brute Force', 'Credential Access']] };
   const apiFetch = vi.fn(async path => {
     if (path === '/live/status') return { json: async () => ({ ...status, running: true }) };
-    calls += 1;
-    return { json: async () => calls === 1 ? { items: [], next_id: 0 } : { items: [{ id: 1, alert, incident }], next_id: 1 } };
+    if (path.startsWith('/live/feed')) {
+      feedCalls += 1;
+      return { json: async () => feedCalls === 1
+        ? { items: [], next_id: 0 }
+        : { items: [{ id: 1, alert, incident }], next_id: 1 } };
+    }
+    if (path === '/live/series?minutes=60') return { json: async () => ({
+      anchor: '2024-01-01 00:01:00',
+      points: Array.from({ length: 60 }, (_, index) => ({
+        minute: `2024-01-01 00:${String(index + 1).padStart(2, '0')}:00`, lines: index, alerts: index === 59 ? 1 : 0,
+      })),
+    }) };
+    if (path.startsWith('/incidents')) return { json: async () => [incident] };
+    return { json: async () => ({ minutes: 5, ips: [], users: [], paths: [] }) };
   });
   const openIncident = vi.fn();
   render(<LiveMonitoring apiFetch={apiFetch} openIncident={openIncident} />);
   await act(async () => {});
-  expect(screen.getByText('No live findings or incidents yet.')).toBeTruthy();
   await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
-  const feed = screen.getByRole('region', { name: 'Live feed' });
-  expect(within(feed).getByText('brute force')).toBeTruthy();
-  expect(within(feed).getByText('Brute force activity')).toBeTruthy();
-  expect(within(feed).getByText('MITRE: T1110')).toBeTruthy();
-  expect(within(feed).getByText('File auth.log.1 · Line 3')).toBeTruthy();
-  expect(within(feed).getAllByText('HIGH')).toHaveLength(2);
+  expect(screen.getByText('brute force')).toBeTruthy();
+  expect(screen.getByText('SSH failures')).toBeTruthy();
+  expect(screen.getByText('192.0.2.1')).toBeTruthy();
+  expect(screen.getByText('1 rule alerts · 60 min')).toBeTruthy();
+  expect(screen.getByText('Open incidents')).toBeTruthy();
   expect(apiFetch).toHaveBeenCalledWith('/live/feed?since=0');
 });
 
-it('shows one entry per ingestion event and the rotation counters', async () => {
+it('shows a possible ingestion gap in the Live status card', async () => {
   const events = [
     { id: 1, kind: 'rotation', path: 'auth.log', lines_drained: 2, possible_gap: false,
       detail: 'Rotated file drained', created_at: '2026-01-01' },
@@ -121,27 +133,47 @@ it('shows one entry per ingestion event and the rotation counters', async () => 
   const apiFetch = vi.fn(async path => ({
     json: async () => path === '/live/status'
       ? { ...status, rotations_detected: 1, truncations_detected: 1, possible_gap: true, ingestion_events: events }
-      : { items: [], next_id: 0 },
+      : path === '/live/series?minutes=60' ? { anchor: null, points: [] }
+        : path.startsWith('/incidents') ? [] : { items: [], next_id: 0 },
   }));
   render(<LiveMonitoring apiFetch={apiFetch} openIncident={vi.fn()} />);
-  const strip = await screen.findByRole('region', { name: 'Ingestion events' });
-  expect(within(strip).getAllByRole('listitem')).toHaveLength(3);
-  expect(within(strip).getByText(/2 lines drained/)).toBeTruthy();
-  expect(within(strip).getByText('Truncation detected')).toBeTruthy();
-  expect(within(strip).getByText('Possible gap')).toBeTruthy();
-  expect(screen.getByText('Rotations detected').nextSibling.textContent).toBe('1');
-  expect(screen.getByText('Truncations detected').nextSibling.textContent).toBe('1');
+  expect(await screen.findByText('Possible ingestion gap')).toBeTruthy();
+});
+
+it('surfaces and retries incident-open errors in the Live workspace', async () => {
+  const user = userEvent.setup();
+  const onRetryExternalError = vi.fn();
+  const apiFetch = vi.fn(async path => ({
+    json: async () => path === '/live/status' ? status
+      : path.startsWith('/live/feed') ? { items: [], next_id: 0 }
+        : path === '/live/series?minutes=60' ? { anchor: null, points: [] }
+          : path.startsWith('/incidents') ? [] : { minutes: 5, ips: [], users: [], paths: [] },
+  }));
+  render(<LiveMonitoring apiFetch={apiFetch} openIncident={vi.fn()} externalError="Incident unavailable"
+    onRetryExternalError={onRetryExternalError} />);
+  await user.click(await screen.findByRole('link', { name: 'Live Feed' }));
+  expect(screen.getByRole('alert').textContent).toContain('Incident unavailable');
+  await user.click(screen.getByRole('button', { name: 'Retry' }));
+  expect(onRetryExternalError).toHaveBeenCalledOnce();
 });
 
 it('starts and stops monitoring', async () => {
   const user = userEvent.setup();
+  let running = false;
   const apiFetch = vi.fn(async (path, options = {}) => ({
-    json: async () => path === '/live/feed?since=0' ? { items: [], next_id: 0 }
-      : { ...status, running: options.method === 'POST' && path === '/live/start' },
+    json: async () => {
+      if (path === '/live/status') return { ...status, running };
+      if (path.startsWith('/live/feed')) return { items: [], next_id: 0 };
+      if (path === '/live/series?minutes=60') return { anchor: null, points: [] };
+      if (path.startsWith('/incidents')) return [];
+      if (options.method === 'POST' && path === '/live/start') running = true;
+      if (options.method === 'POST' && path === '/live/stop') running = false;
+      return { ...status, running };
+    },
   }));
   render(<LiveMonitoring apiFetch={apiFetch} openIncident={vi.fn()} />);
-  await user.click(await screen.findByRole('button', { name: 'Start monitoring' }));
-  expect(await screen.findByRole('button', { name: 'Stop monitoring' })).toBeTruthy();
-  await user.click(screen.getByRole('button', { name: 'Stop monitoring' }));
+  await user.click(await screen.findByRole('button', { name: 'Start', exact: true }));
+  expect(await screen.findByRole('button', { name: 'Stop', exact: true })).toBeTruthy();
+  await user.click(screen.getByRole('button', { name: 'Stop', exact: true }));
   await waitFor(() => expect(apiFetch).toHaveBeenCalledWith('/live/stop', { method: 'POST' }));
 });

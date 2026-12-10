@@ -164,7 +164,7 @@ def test_intelligence_api_mock_fallback_and_history(client, monkeypatch):
     monkeypatch.setattr(intel, "_check_abuseipdb", lambda _ip: pytest.fail("unexpected AbuseIPDB request"))
 
     known = client.get("/api/intel/45.33.32.156")
-    unknown = client.get("/api/intel/192.0.2.99")
+    unknown = client.get("/api/intel/8.8.8.8")
     assert known.status_code == unknown.status_code == 200
     assert known.json()["malicious"] is None
     assert known.json()["source"] == "unavailable"
@@ -172,6 +172,19 @@ def test_intelligence_api_mock_fallback_and_history(client, monkeypatch):
     assert unknown.json()["score"] is None
     assert "provenance" in unknown.json()
     assert len(client.get("/api/intel/all").json()) == 2
+
+
+def test_intelligence_does_not_send_private_or_reserved_ips_to_providers(client, monkeypatch):
+    monkeypatch.setattr(intel, "VT_KEY", "test-key")
+    monkeypatch.setattr(intel, "ABUSE_KEY", "test-key")
+    monkeypatch.setattr(intel, "_check_virustotal", lambda _ip: pytest.fail("unexpected VirusTotal request"))
+    monkeypatch.setattr(intel, "_check_abuseipdb", lambda _ip: pytest.fail("unexpected AbuseIPDB request"))
+
+    for ip in ("10.0.0.1", "192.0.2.99", "2001:db8::1", "fc00::1"):
+        result = client.get(f"/api/intel/{ip}").json()
+        assert result["source"] == "private/reserved"
+        assert result["provenance"]["status"] == "private_or_reserved"
+    assert client.get("/api/intel/all").json() == []
 
 
 def test_intelligence_api_merges_mocked_provider_results(client, monkeypatch):
@@ -186,7 +199,7 @@ def test_intelligence_api_merges_mocked_provider_results(client, monkeypatch):
         "country": "US", "reports": 8, "isp": "Example ISP",
     }, {"status": "ok"}))
 
-    result = client.get("/api/intel/203.0.113.8").json()
+    result = client.get("/api/intel/8.8.4.4").json()
 
     assert result["malicious"] is True
     assert result["score"] == 75

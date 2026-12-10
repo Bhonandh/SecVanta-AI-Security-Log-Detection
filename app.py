@@ -597,6 +597,25 @@ def live_feed(since: int = Query(default=0, ge=0)):
     return {"items": items, "next_id": items[-1]["id"] if items else since}
 
 
+@api.get("/live/incidents")
+def live_incidents(limit: int = Query(default=200, ge=1, le=1000)):
+    return store.get_live_incidents(limit)
+
+
+@api.get("/live/entities")
+def live_entities(minutes: int = Query(default=5, ge=1)):
+    if minutes not in (5, 15, 60):
+        raise HTTPException(status_code=422, detail="minutes must be 5, 15, or 60")
+    return store.get_live_entities(minutes)
+
+
+@api.get("/live/series")
+def live_series(minutes: int = Query(default=60, ge=1)):
+    if minutes != 60:
+        raise HTTPException(status_code=422, detail="minutes must be 60")
+    return store.get_live_series()
+
+
 @api.post("/analysis", status_code=201)
 async def create_analysis(request: Request, source: Literal["ssh", "apache", "edr", "dns", "dhcp", "sqlserver", "postgresql", "mixed"]):
     if not _check_rate(request.client.host if request.client else "unknown"):
@@ -973,20 +992,26 @@ def incident_analyze(incident_id: str):
     return result
 
 
-def _report_data(incident_id=None, status=None):
+def _report_data(incident_id=None, status=None, scope=None):
     if incident_id:
         item = store.get_incident(incident_id)
         if not item:
             raise HTTPException(status_code=404, detail="Incident not found")
         return [item]
+    if scope == "live":
+        incidents = store.get_live_incidents(limit=1000)
+        if status:
+            incidents = [item for item in incidents if item["status"] == status]
+        return [store.get_incident(item["id"]) for item in incidents]
     return [store.get_incident(item["id"]) for item in store.get_incidents(status=status, limit=1000)]
 
 
 @api.get("/reports/{report_format}")
 def report(report_format: Literal["json", "csv", "pdf"], incident_id: str | None = None,
-           status: Literal["New", "Open", "Investigating", "Resolved", "False Positive"] | None = None):
-    data = _report_data(incident_id, status)
-    filename_id = re.sub(r"[^A-Za-z0-9_-]", "", incident_id or "all")[:60] or "all"
+           status: Literal["New", "Open", "Investigating", "Resolved", "False Positive"] | None = None,
+           scope: Literal["live"] | None = None):
+    data = _report_data(incident_id, status, scope)
+    filename_id = re.sub(r"[^A-Za-z0-9_-]", "", incident_id or ("live-session" if scope == "live" else "all"))[:60] or "all"
     if report_format == "json":
         content = json.dumps({"generated_at": store.now_ts(), "incidents": data}, indent=2, ensure_ascii=False)
         return Response(content, media_type="application/json", headers={"Content-Disposition": f'attachment; filename="secvanta-{filename_id}.json"'})

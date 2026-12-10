@@ -1,5 +1,5 @@
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import time
 
 from fastapi.testclient import TestClient
@@ -42,10 +42,119 @@ def test_all_live_routes_require_auth(isolated_store, monkeypatch):
             ("GET", "/api/live/status"),
             ("PUT", "/api/live/config"),
             ("GET", "/api/live/feed"),
+            ("GET", "/api/live/incidents"),
+            ("GET", "/api/live/entities"),
+            ("GET", "/api/live/series"),
         ]
         for method, url in requests:
             assert client.request(method, url, json={"files": []} if method == "PUT" else None).status_code == 401
         assert client.put("/api/live/config", json={"files": []}, headers={"Origin": "https://evil.example"}).status_code == 403
+
+
+def _offset(timestamp, seconds):
+    value = datetime.strptime(timestamp, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    return (value + timedelta(seconds=seconds)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def test_live_entities_validate_window_and_ignore_far_future_events(client, monkeypatch):
+    wall_clock = "2026-01-02 12:00:00"
+    monkeypatch.setattr(store, "now_ts", lambda: wall_clock)
+    anchor = _offset(wall_clock, 4 * 60)
+    for _ in range(3):
+        store.add_log("192.0.2.10", "ssh_login", "alice", "failed", path="/admin",
+                      timestamp=_offset(anchor, -60))
+    for _ in range(2):
+        store.add_log("192.0.2.11", "ssh_login", "bob", "failed", path="/login",
+                      timestamp=_offset(anchor, -60))
+    store.add_log("192.0.2.99", "ssh_login", "latest", "failed", path="/latest", timestamp=anchor)
+    store.add_log("192.0.2.20", "ssh_login", "stale", "failed", path="/stale",
+                  timestamp=_offset(anchor, -301))
+    store.add_log("192.0.2.250", "ssh_login", "future", "failed", path="/future",
+                  timestamp=_offset(wall_clock, 6 * 60))
+    for index in range(12):
+        store.add_log(f"198.51.100.{index + 1}", "ssh_login", f"user-{index}",
+                      "failed", path=f"/path-{index}", timestamp=_offset(anchor, -120))
+
+    for minutes in (5, 15, 60):
+        response = client.get(f"/api/live/entities?minutes={minutes}")
+        assert response.status_code == 200
+    result = client.get("/api/live/entities?minutes=5").json()
+    assert result["anchor"] == anchor
+    assert len(result["ips"]) == len(result["users"]) == len(result["paths"]) == 10
+    assert result["ips"][0] == {"value": "192.0.2.10", "count": 3}
+    assert "192.0.2.20" not in {item["value"] for item in result["ips"]}
+    assert "192.0.2.250" not in {item["value"] for item in result["ips"]}
+    assert client.get("/api/live/entities?minutes=1").status_code == 422
+
+
+def test_live_series_returns_minute_buckets_for_lines_and_alerts(client, monkeypatch):
+    wall_clock = "2026-01-02 12:00:00"
+    monkeypatch.setattr(store, "now_ts", lambda: wall_clock)
+    anchor = _offset(wall_clock, 2 * 60)
+    for _ in range(2):
+        store.add_log("192.0.2.10", "ssh_login", "alice", "failed",
+                      timestamp=_offset(wall_clock, 60))
+    store.add_log("192.0.2.11", "ssh_login", "bob", "failed", timestamp=anchor)
+    store.add_log("192.0.2.12", "ssh_login", "future", "failed",
+                  timestamp=_offset(wall_clock, 6 * 60))
+    store.add_alert("brute_force", "HIGH", "192.0.2.10", "SSH failures",
+                    "T1110", "Brute Force", event_timestamp=_offset(wall_clock, 60))
+    store.add_alert("brute_force", "HIGH", "192.0.2.11", "SSH failures",
+                    "T1110", "Brute Force", event_timestamp=anchor)
+
+    response = client.get("/api/live/series?minutes=60")
+    assert response.status_code == 200
+    result = response.json()
+    assert result["anchor"] == anchor
+    assert len(result["points"]) == 60
+    points = {item["minute"]: item for item in result["points"]}
+    assert points["2026-01-02 12:01:00"] == {
+        "minute": "2026-01-02 12:01:00", "lines": 2, "alerts": 1,
+    }
+    assert points["2026-01-02 12:02:00"] == {
+        "minute": "2026-01-02 12:02:00", "lines": 1, "alerts": 1,
+    }
+    assert sum(item["lines"] for item in result["points"]) == 3
+    assert client.get("/api/live/series?minutes=5").status_code == 422
+
+
+def test_live_incidents_are_scoped_to_the_persistent_live_batch(isolated_store, monkeypatch):
+    from incidents.service import correlate_alerts
+
+    clock = {"value": "2026-01-02 11:59:00"}
+    monkeypatch.setattr(store, "now_ts", lambda: clock["value"])
+    old_alert = store.add_alert(
+        "brute_force", "HIGH", "192.0.2.10", "Old alert", "T1110", "Brute Force",
+        event_timestamp=clock["value"],
+    )
+    old_incident = correlate_alerts([old_alert])[0]
+    clock["value"] = "2026-01-02 12:00:00"
+    batch = store.live_batch()
+    store.link_analysis_alert(batch["id"], old_alert["id"])
+
+    live_alert = store.add_alert(
+        "brute_force", "HIGH", "192.0.2.20", "Live alert", "T1110", "Brute Force",
+        event_timestamp=clock["value"],
+    )
+    live_incident = correlate_alerts([live_alert])[0]
+    store.link_analysis_alert(batch["id"], live_alert["id"])
+
+    app.dependency_overrides[require_auth] = lambda: "test-analyst"
+    try:
+        with TestClient(app) as first:
+            first_result = first.get("/api/live/incidents").json()
+            assert [item["id"] for item in first_result] == [live_incident["id"]]
+            report = first.get("/api/reports/json?scope=live")
+            assert report.status_code == 200
+            assert [item["id"] for item in report.json()["incidents"]] == [live_incident["id"]]
+            assert "live-session" in report.headers["content-disposition"]
+        with TestClient(app) as restarted:
+            second_result = restarted.get("/api/live/incidents").json()
+            assert [item["id"] for item in second_result] == [live_incident["id"]]
+            assert store.live_batch()["id"] == batch["id"]
+    finally:
+        app.dependency_overrides.clear()
+    assert old_incident["id"] not in {item["id"] for item in first_result}
 
 
 def test_config_lifecycle_status_and_live_only_feed(client, isolated_store, monkeypatch):
@@ -65,10 +174,18 @@ def test_config_lifecycle_status_and_live_only_feed(client, isolated_store, monk
     assert status["running"] is True
     assert status["files"][0]["offset"] == len(data.encode())
     assert status["files"][0]["file_line_number"] == 6
+    assert status["files"][0]["lines_processed"] == 6
+    assert status["files"][0]["parse_errors"] == 1
     assert status["lag_bytes"] == 0
     assert status["parse_errors"] == 1
     assert status["last_event_time"]
     assert status["alerts_created"] >= 1
+    store.add_live_ingestion_event("auth.log", "rotation", "Rotated source")
+    store.add_live_ingestion_event("auth.log", "truncation", "Truncated source", possible_gap=True)
+    source_status = client.get("/api/live/status").json()["files"][0]
+    assert source_status["rotations"] == 1
+    assert source_status["truncations"] == 1
+    assert source_status["possible_gap"] is True
     feed = client.get("/api/live/feed?since=0").json()
     assert any(item["alert"]["alert_type"] == "brute_force" and item["incident"]
                and item["alert"]["mitre_id"] == "T1110" for item in feed["items"])

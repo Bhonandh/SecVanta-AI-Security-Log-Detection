@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS alerts (
     fingerprint TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS ix_alerts_active ON alerts(resolved, severity, timestamp);
+CREATE INDEX IF NOT EXISTS ix_alerts_time ON alerts(timestamp);
 CREATE UNIQUE INDEX IF NOT EXISTS ux_alert_fingerprint ON alerts(fingerprint) WHERE fingerprint <> '';
 CREATE TABLE IF NOT EXISTS incidents (
     id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL,
@@ -170,6 +171,7 @@ def _initialize(conn, db_path):
             conn.execute("ALTER TABLE alerts ADD COLUMN affected_domains_json TEXT NOT NULL DEFAULT '[]'")
         if 'event_timestamp' not in alert_columns:
             conn.execute('ALTER TABLE alerts ADD COLUMN event_timestamp TEXT')
+        conn.execute('CREATE INDEX IF NOT EXISTS ix_alerts_event_time ON alerts(event_timestamp)')
         log_columns = {row['name'] for row in conn.execute('PRAGMA table_info(logs)')}
         if 'structured_data_json' not in log_columns:
             conn.execute("ALTER TABLE logs ADD COLUMN structured_data_json TEXT NOT NULL DEFAULT ''")
@@ -466,6 +468,96 @@ def get_latest_log_timestamp():
         ).fetchone()[0]
 
 
+def _live_window(conn, minutes):
+    eligible_latest = datetime.fromtimestamp(
+        _timestamp_epoch(now_ts()) + 5 * 60, timezone.utc
+    ).strftime('%Y-%m-%d %H:%M:%S')
+    anchor = conn.execute(
+        'SELECT MAX(timestamp) FROM logs WHERE timestamp<=?', (eligible_latest,)
+    ).fetchone()[0]
+    if anchor is None:
+        return None, None
+    start = datetime.fromtimestamp(
+        _timestamp_epoch(anchor) - minutes * 60, timezone.utc
+    ).strftime('%Y-%m-%d %H:%M:%S')
+    return start, anchor
+
+
+def _top_live_entities(conn, column, start, anchor):
+    rows = conn.execute(f'''SELECT {column} AS value,COUNT(*) AS count
+                            FROM logs
+                            WHERE timestamp>=? AND timestamp<=? AND {column} NOT IN ('','-')
+                            GROUP BY {column}
+                            ORDER BY count DESC,value
+                            LIMIT 10''', (start, anchor)).fetchall()
+    return [{'value': row['value'], 'count': row['count']} for row in rows]
+
+
+def get_live_entities(minutes):
+    if minutes not in (5, 15, 60):
+        raise ValueError('minutes must be 5, 15, or 60')
+    with _db() as conn:
+        start, anchor = _live_window(conn, minutes)
+        if anchor is None:
+            return {'minutes': minutes, 'anchor': None, 'ips': [], 'users': [], 'paths': []}
+        return {
+            'minutes': minutes,
+            'anchor': anchor,
+            'ips': _top_live_entities(conn, 'source_ip', start, anchor),
+            'users': _top_live_entities(conn, 'username', start, anchor),
+            'paths': _top_live_entities(conn, 'path', start, anchor),
+        }
+
+
+def get_live_series():
+    minutes = 60
+    with _db() as conn:
+        _, anchor = _live_window(conn, minutes)
+        if anchor is None:
+            return {'minutes': minutes, 'anchor': None, 'points': []}
+
+        anchor_minute = datetime.strptime(anchor, '%Y-%m-%d %H:%M:%S').replace(
+            tzinfo=timezone.utc, second=0, microsecond=0
+        )
+        first_minute = datetime.fromtimestamp(
+            anchor_minute.timestamp() - (minutes - 1) * 60, timezone.utc
+        )
+        start = first_minute.strftime('%Y-%m-%d %H:%M:%S')
+        end = anchor_minute.strftime('%Y-%m-%d %H:%M:%S')
+        line_counts = {
+            row['minute']: row['count'] for row in conn.execute(
+                '''SELECT strftime('%Y-%m-%d %H:%M:00',timestamp) AS minute,COUNT(*) AS count
+                   FROM logs WHERE timestamp>=? AND timestamp<=? GROUP BY minute''',
+                (start, anchor),
+            )
+        }
+        alert_counts = {}
+        alert_rows = conn.execute(
+            '''SELECT strftime('%Y-%m-%d %H:%M:00',event_timestamp) AS minute,COUNT(*) AS count
+               FROM alerts WHERE event_timestamp>=? AND event_timestamp<=? GROUP BY minute
+               UNION ALL
+               SELECT strftime('%Y-%m-%d %H:%M:00',timestamp) AS minute,COUNT(*) AS count
+               FROM alerts WHERE event_timestamp IS NULL AND timestamp>=? AND timestamp<=?
+               GROUP BY minute''',
+            (start, anchor, start, anchor),
+        )
+        for row in alert_rows:
+            if row['minute']:
+                alert_counts[row['minute']] = alert_counts.get(row['minute'], 0) + row['count']
+
+        points = []
+        for offset in range(minutes):
+            minute = datetime.fromtimestamp(
+                first_minute.timestamp() + offset * 60, timezone.utc
+            ).strftime('%Y-%m-%d %H:%M:00')
+            points.append({
+                'minute': minute,
+                'lines': line_counts.get(minute, 0),
+                'alerts': alert_counts.get(minute, 0),
+            })
+        return {'minutes': minutes, 'anchor': anchor, 'points': points}
+
+
 def add_alert(alert_type, severity, source_ip, description, mitre_id, mitre_technique,
               tactic='', evidence=None, affected_ips=None, affected_users=None,
               affected_paths=None, confidence='MEDIUM', remediation=None, fingerprint='', event_timestamp=None,
@@ -570,6 +662,46 @@ def get_live_summary():
         }
 
 
+def get_live_file_stats():
+        with _db() as conn:
+            line_rows = conn.execute('''SELECT ll.path, COUNT(*) AS lines_processed,
+                                        SUM(CASE WHEN al.status='error' THEN 1 ELSE 0 END) AS parse_errors
+                                        FROM live_session s
+                                        JOIN live_lines ll ON ll.batch_id=s.batch_id
+                                        JOIN analysis_lines al ON al.batch_id=ll.batch_id
+                                            AND al.line_number=ll.line_number
+                                        WHERE s.singleton=1
+                                        GROUP BY ll.path''').fetchall()
+            event_rows = conn.execute('''SELECT path,
+                                         SUM(CASE WHEN kind='rotation' THEN 1 ELSE 0 END) AS rotations,
+                                         SUM(CASE WHEN kind='truncation' THEN 1 ELSE 0 END) AS truncations,
+                                         MAX(possible_gap) AS possible_gap
+                                         FROM live_ingestion_events GROUP BY path''').fetchall()
+        result = {
+            row['path']: {
+                'lines_processed': row['lines_processed'],
+                'parse_errors': row['parse_errors'],
+                'rotations': 0,
+                'truncations': 0,
+                'possible_gap': False,
+            }
+            for row in line_rows
+        }
+        for row in event_rows:
+            result.setdefault(row['path'], {
+                'lines_processed': 0,
+                'parse_errors': 0,
+                'rotations': 0,
+                'truncations': 0,
+                'possible_gap': False,
+            }).update({
+                'rotations': row['rotations'],
+                'truncations': row['truncations'],
+                'possible_gap': bool(row['possible_gap']),
+            })
+        return result
+
+
 def get_live_feed(since=0, limit=100):
     with _db() as conn:
         rows = conn.execute('''SELECT a.*,ia.incident_id FROM live_session s
@@ -582,6 +714,20 @@ def get_live_feed(since=0, limit=100):
     return [{'id': alert['id'], 'alert': alert,
              'incident': get_incident(alert['incident_id'], include_details=False) if alert['incident_id'] else None}
             for alert in alerts]
+
+
+def get_live_incidents(limit=1000):
+    with _db() as conn:
+        rows = conn.execute('''SELECT DISTINCT i.* FROM live_session s
+                            JOIN analysis_batches b ON b.id=s.batch_id
+                            JOIN analysis_alerts ba ON ba.batch_id=b.id
+                            JOIN alerts a ON a.id=ba.alert_id AND a.timestamp>=b.created_at
+                            JOIN incident_alerts ia ON ia.alert_id=a.id
+                            JOIN incidents i ON i.id=ia.incident_id
+                            WHERE s.singleton=1
+                            ORDER BY i.updated_at DESC,i.id DESC
+                            LIMIT ?''', (min(max(int(limit), 1), 1000),)).fetchall()
+        return [_incident_dict(row) for row in rows]
 
 
 def live_batch():

@@ -3,6 +3,7 @@ import './chart.css';
 import KpiDialog from './KpiDialog.jsx';
 import AnalysisWorkspace from './AnalysisWorkspace.jsx';
 import LiveMonitoring from './LiveMonitoring.jsx';
+import LiveIncidentDetail from './live/IncidentDetail.jsx';
 import { FindingRow, IncidentCard } from './FeedCards.jsx';
 import { logSources } from './logSources.js';
 
@@ -35,6 +36,9 @@ function App() {
   const [alerts, setAlerts] = useState([]);
   const [incidents, setIncidents] = useState([]);
   const [detail, setDetail] = useState(null);
+  const [detailError, setDetailError] = useState('');
+  const [liveActionError, setLiveActionError] = useState('');
+  const [failedLiveIncidentId, setFailedLiveIncidentId] = useState('');
   const [analysis, setAnalysis] = useState(null);
   const [statusFilter, setStatusFilter] = useState('');
   const [severityFilter, setSeverityFilter] = useState('');
@@ -64,7 +68,7 @@ function App() {
     return response;
   }, [credentials]);
 
-  const refresh = useCallback(async (auth = credentials) => {
+  const refresh = useCallback(async (auth = credentials, reportError = setError) => {
     if (!auth) return;
     setLoading(true);
     setError('');
@@ -88,7 +92,7 @@ function App() {
       setIncidents(await incidentsResponse.json());
       setEventCounts(await countsResponse.json());
     } catch (e) {
-      setError(e.message);
+      reportError(e.message);
     } finally {
       setLoading(false);
     }
@@ -109,22 +113,32 @@ function App() {
   };
 
   const openIncident = async id => {
-    setError(''); setAnalysis(null);
+    setError(''); setDetailError(''); setLiveActionError(''); setFailedLiveIncidentId(''); setAnalysis(null);
     try {
       const response = await apiFetch(`/incidents/${encodeURIComponent(id)}`);
       setDetail(await response.json());
-    } catch (e) { setError(e.message); }
+    } catch (e) {
+      if (mode === 'live') {
+        setFailedLiveIncidentId(id);
+        setLiveActionError(e.message);
+      }
+      else setError(e.message);
+    }
   };
 
   const updateIncident = async changes => {
     if (!detail) return;
+    setDetailError('');
     try {
       const response = await apiFetch(`/incidents/${encodeURIComponent(detail.id)}`, {
         method: 'PATCH', body: JSON.stringify(changes),
       });
       setDetail({ ...detail, ...await response.json() });
-      await refresh();
-    } catch (e) { setError(e.message); }
+      await refresh(credentials, mode === 'live' ? setDetailError : setError);
+    } catch (e) {
+      if (mode === 'live') setDetailError(e.message);
+      else setError(e.message);
+    }
   };
 
   const changeIncidentStatus = status => {
@@ -138,31 +152,43 @@ function App() {
     const form = event.currentTarget;
     const note = new FormData(form).get('note')?.toString().trim();
     if (!note || !detail) return;
+    setDetailError('');
     try {
       await apiFetch(`/incidents/${encodeURIComponent(detail.id)}/notes`, { method: 'POST', body: JSON.stringify({ note }) });
       form.reset();
       await openIncident(detail.id);
-    } catch (e) { setError(e.message); }
+    } catch (e) {
+      if (mode === 'live') setDetailError(e.message);
+      else setError(e.message);
+    }
   };
 
   const runAnalysis = async () => {
     if (!detail) return;
+    setDetailError('');
     setNotice('');
     try {
       const response = await apiFetch(`/incidents/${encodeURIComponent(detail.id)}/analyze`, { method: 'POST' });
       setAnalysis(await response.json());
       const refreshed = await apiFetch(`/incidents/${encodeURIComponent(detail.id)}`);
       setDetail(await refreshed.json());
-    } catch (e) { setError(e.message); }
+    } catch (e) {
+      if (mode === 'live') setDetailError(e.message);
+      else setError(e.message);
+    }
   };
 
   const downloadReport = async format => {
     if (!detail) return;
+    setDetailError('');
     try {
       const response = await apiFetch(`/reports/${format}?incident_id=${encodeURIComponent(detail.id)}`);
       const blob = await response.blob();
       saveBlob(blob, `secvanta-${detail.id}.${format}`);
-    } catch (e) { setError(e.message); }
+    } catch (e) {
+      if (mode === 'live') setDetailError(e.message);
+      else setError(e.message);
+    }
   };
 
   const loadDemo = async () => {
@@ -191,7 +217,8 @@ function App() {
     {error && <div className="error-box">{error}</div>}<button className="primary wide">Connect securely</button>
   </form></main>;
 
-  return <div className="app-shell">
+  return <>
+    <div className="app-shell" hidden={mode !== 'manual'}>
     <aside className="sidebar">
       <div className="brand"><div className="brand-mark">V</div><div><b>SecVanta</b><small>DETECT. ANALYZE. RESPOND.</small></div></div>
       <div className="nav-label">WORKSPACE</div><a className="nav-item active" href="#overview">◈ <span>Overview</span></a><a className="nav-item" href="#analysis-workspace">⌕ <span>Log analysis</span></a><a className="nav-item" href="#events">⌁ <span>Event stream</span></a><a className="nav-item" href="#findings">◇ <span>Findings</span></a><a className="nav-item" href="#incidents">▣ <span>Incidents</span></a>
@@ -202,7 +229,6 @@ function App() {
         <button type="button" aria-pressed={mode === 'manual'} onClick={() => setMode('manual')}>Manual Analysis</button>
         <button type="button" aria-pressed={mode === 'live'} onClick={() => setMode('live')}>Live Monitoring</button>
       </div>
-      <div hidden={mode !== 'manual'}>
       <header className="topbar"><div><p className="eyebrow">DEFENSIVE MONITORING</p><h1>Security overview</h1></div><div className="top-actions"><button className="button secondary" onClick={loadDemo}>Load demo data</button><button className="button" onClick={() => refresh()}>↻ Refresh</button></div></header>
       {error && <div className="error-box banner">{error}<button onClick={() => setError('')}>×</button></div>}
       {notice && <div className="notice-box">{notice}<button onClick={() => setNotice('')}>×</button></div>}
@@ -236,13 +262,27 @@ function App() {
       <section id="incidents" className="panel section-panel"><div className="panel-heading"><div><p className="eyebrow">CORRELATED CASES</p><h2>Incident investigations</h2></div><div className="filters"><select aria-label="Filter incidents" value={statusFilter} onChange={e => setStatusFilter(e.target.value)}><option value="">All statuses</option>{statuses.map(value => <option key={value}>{value}</option>)}</select><div className="report-buttons">{['json', 'csv', 'pdf'].map(format => <button className="button tiny secondary" key={format} onClick={() => downloadAll(format)}>{format.toUpperCase()}</button>)}</div></div></div>
         {incidents.length ? <div className="incident-grid">{incidents.map(incident => <IncidentCard key={incident.id} incident={incident} openIncident={openIncident} />)}</div> : <Empty text="No correlated incidents yet. Detections will create incidents automatically." />}
       </section>
-      </div>
-      {mode === 'live' && <><LiveMonitoring apiFetch={apiFetch} openIncident={openIncident} />{error && <div className="error-box banner" role="alert">{error}<button onClick={() => setError('')}>×</button></div>}</>}
-      {detail && <IncidentDrawer incident={detail} analysis={analysis} onClose={() => { setDetail(null); setAnalysis(null); }} onStatus={changeIncidentStatus} onSeverity={severity => updateIncident({ severity })} onNote={submitNote} onAnalyze={runAnalysis} onReport={downloadReport} />}
-      {kpiDialog && <KpiDialog key={typeof kpiDialog === 'string' ? kpiDialog : kpiDialog.id} kind={typeof kpiDialog === 'string' ? kpiDialog : 'events'} source={typeof kpiDialog === 'string' ? undefined : kpiDialog} apiFetch={apiFetch} onClose={closeKpiDialog} />}
       <footer>SecVanta · local defensive analysis · risk scores are deterministic and separate from AI output</footer>
     </main>
-  </div>;
+    </div>
+    {mode === 'live' && <LiveMonitoring
+      apiFetch={apiFetch}
+      openIncident={openIncident}
+      externalError={liveActionError}
+      onRetryExternalError={() => failedLiveIncidentId
+        ? openIncident(failedLiveIncidentId) : setLiveActionError('')}
+      onModeChange={setMode}
+      onSignOut={() => { setCredentials(null); setEventCounts(null); }}
+    />}
+    {detail && mode === 'live' && <LiveIncidentDetail incident={detail} analysis={analysis} apiFetch={apiFetch}
+      error={detailError} onClose={() => { setDetail(null); setAnalysis(null); setDetailError(''); }}
+      onStatus={changeIncidentStatus}
+      onSeverity={severity => updateIncident({ severity })} onNote={submitNote} onAnalyze={runAnalysis} onReport={downloadReport} />}
+    {detail && mode === 'manual' && <IncidentDrawer incident={detail} analysis={analysis}
+      onClose={() => { setDetail(null); setAnalysis(null); }} onStatus={changeIncidentStatus}
+      onSeverity={severity => updateIncident({ severity })} onNote={submitNote} onAnalyze={runAnalysis} onReport={downloadReport} />}
+    {kpiDialog && <KpiDialog key={typeof kpiDialog === 'string' ? kpiDialog : kpiDialog.id} kind={typeof kpiDialog === 'string' ? kpiDialog : 'events'} source={typeof kpiDialog === 'string' ? undefined : kpiDialog} apiFetch={apiFetch} onClose={closeKpiDialog} />}
+  </>;
 }
 
 function Metric({ label, value, icon, tone, detail, onClick }) {

@@ -128,6 +128,14 @@ class LiveManager:
         config = await asyncio.to_thread(store.get_live_configuration)
         summary = await asyncio.to_thread(store.get_live_summary)
         files = await asyncio.to_thread(self._files_status, config["files"], self._tailer)
+        file_stats = await asyncio.to_thread(store.get_live_file_stats)
+        files = [{
+            **item,
+            **file_stats.get(item["path"], {
+                "lines_processed": 0, "parse_errors": 0, "rotations": 0,
+                "truncations": 0, "possible_gap": False,
+            }),
+        } for item in files]
         events = await asyncio.to_thread(store.get_live_ingestion_events, 50)
         now = time.monotonic()
         rate = 0.0

@@ -125,6 +125,8 @@ Authenticated, read-only endpoints under `/api/live`.
 
 Tactic counts and severity counts should come from existing alert data. Add a small endpoint only if the feed cannot supply them.
 
+The existing `/api/live/status` response also includes per-file processed-line, parse-error, rotation, truncation, and possible-gap counts for the Sources view. Incident-list exports accept `scope=live` to limit the report to the persisted live batch. IP-intelligence lookups classify private and reserved addresses locally and must not send them to providers.
+
 **Tests:** authentication on each route, accepted values, aggregation correctness, and anchor rule.
 
 ## Tests

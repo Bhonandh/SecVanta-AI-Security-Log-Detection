@@ -76,6 +76,14 @@ def check_ip(ip: str) -> dict:
         return {"ip": ip, "malicious": None, "score": None, "country": None,
                 "source": "unavailable", "provenance": {"status": "invalid_ip"}}
 
+    address = ipaddress.ip_address(ip)
+    if not address.is_global:
+        return {
+            "ip": ip, "malicious": None, "score": None, "country": None,
+            "source": "private/reserved",
+            "provenance": {"status": "private_or_reserved"},
+        }
+
     cached = get_cached_intel(ip, max_age_seconds=3600)
     if cached:
         provider_states = cached.get("provenance", {}).get("providers", {}).values()

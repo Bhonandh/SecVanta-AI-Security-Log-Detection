@@ -131,15 +131,15 @@ def test_intelligence_provider_cache_and_provenance(isolated_store, monkeypatch)
         "country": "US", "malicious_votes": 6,
     }, {"status": "ok"}))
 
-    first = intel.check_ip("192.0.2.111")
+    first = intel.check_ip("8.8.8.111")
     monkeypatch.setattr(intel, "_check_virustotal", lambda _ip: (_ for _ in ()).throw(AssertionError("cache miss")))
-    second = intel.check_ip("192.0.2.111")
+    second = intel.check_ip("8.8.8.111")
 
     assert first["malicious"] is True
     assert first["provenance"]["providers"]["virustotal"]["status"] == "ok"
     assert second["source"] == "virustotal"
     assert second["provenance"]["cached"] is True
-    assert calls == ["192.0.2.111"]
+    assert calls == ["8.8.8.111"]
 
 
 def test_incident_reports_and_authenticated_api(client, isolated_store):
