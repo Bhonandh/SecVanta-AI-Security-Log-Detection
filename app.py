@@ -33,7 +33,7 @@ from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.platypus import Paragraph, Preformatted, SimpleDocTemplate, Spacer
 import secrets
 
-from config import settings
+from config import get_env, settings
 from database import store
 from detections.engine import run_all
 from incidents.service import correlate_alerts
@@ -137,7 +137,7 @@ def require_auth(request: Request, credentials: HTTPBasicCredentials | None = De
     if len(settings.auth_password) < 12 and not local_development_password:
         raise HTTPException(
             status_code=503,
-            detail="Set SENTINEL_PASSWORD to at least 12 characters; admin is local-development only",
+            detail="Set SECVANTA_PASSWORD to at least 12 characters; admin is local-development only",
         )
     ip = request.client.host if request.client else "unknown"
     username = credentials.username if credentials else ""
@@ -539,7 +539,7 @@ async def security_headers_and_origin_check(request: Request, call_next):
         origin = request.headers.get("origin")
         allowed_origins = {
             value.strip().rstrip("/")
-            for value in os.getenv("SENTINEL_ALLOWED_ORIGINS", "").split(",")
+            for value in get_env("ALLOWED_ORIGINS").split(",")
             if value.strip()
         }
         if (origin and origin.rstrip("/") not in allowed_origins
@@ -662,7 +662,7 @@ def live_series(minutes: int = Query(default=60, ge=1)):
 
 
 def _demo_mode_enabled():
-    return os.getenv("SECVANTA_DEMO_MODE", "").strip().lower() in {"1", "true", "yes", "on"}
+    return get_env("DEMO_MODE").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _require_demo_mode():

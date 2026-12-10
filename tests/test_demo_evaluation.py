@@ -172,7 +172,7 @@ def test_evaluator_disables_network_and_restores_store(isolated_store, tmp_path,
 def test_evaluator_cli_reports_all_scenarios_without_touching_configured_store(tmp_path):
     protected = tmp_path / "do-not-touch.sqlite3"
     protected.write_text("unchanged")
-    env = {**os.environ, "SENTINEL_SQLITE_FILE": str(protected), "GEMINI_API_KEY": "",
+    env = {**os.environ, "SECVANTA_SQLITE_FILE": str(protected), "SENTINEL_SQLITE_FILE": str(protected), "GEMINI_API_KEY": "",
            "GROQ_API_KEY": "", "VIRUSTOTAL_API_KEY": "", "ABUSEIPDB_API_KEY": ""}
     env.pop("SECVANTA_PROMPT_INJECTION_PATTERNS", None)
     result = subprocess.run([sys.executable, str(ROOT / "tools/evaluate_demo.py")],

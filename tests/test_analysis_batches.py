@@ -333,7 +333,7 @@ def test_incident_snapshot_is_immutable(client):
     assert reopened["incident_snapshot"] == original
     assert reopened["incident_status"] == "Investigating"
     assert reopened["incident_severity"] == "LOW"
-    env = {**os.environ, "SENTINEL_SQLITE_FILE": store.DB_PATH, "SENTINEL_DATA_FILE": store.JSON_PATH,
+    env = {**os.environ, "SECVANTA_SQLITE_FILE": store.DB_PATH, "SECVANTA_DATA_FILE": store.JSON_PATH,
            "PYTHONDONTWRITEBYTECODE": "1"}
     reopened_process = subprocess.run(
         [sys.executable, "-c",

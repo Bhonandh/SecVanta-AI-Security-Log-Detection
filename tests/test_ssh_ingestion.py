@@ -50,6 +50,7 @@ def test_parser_normalizes_ssh_success_failure_and_invalid_user():
 
 
 def test_syslog_year_rollover_and_configured_timezone(monkeypatch):
+    monkeypatch.delenv("SECVANTA_LOG_TIMEZONE", raising=False)
     monkeypatch.setenv("SENTINEL_LOG_TIMEZONE", "America/Los_Angeles")
     local_now = datetime.now(collector.ZoneInfo("America/Los_Angeles"))
     future = local_now + timedelta(days=3)

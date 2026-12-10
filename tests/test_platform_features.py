@@ -205,6 +205,7 @@ def test_basic_auth_and_origin_protection(isolated_store, monkeypatch):
     with TestClient(app) as short_password_client:
         assert short_password_client.get("/api/stats", auth=("analyst", "short")).status_code == 503
     monkeypatch.setattr("app.settings", replace(settings, auth_username="analyst", auth_password="long-test-password"))
+    monkeypatch.delenv("SECVANTA_ALLOWED_ORIGINS", raising=False)
     monkeypatch.setenv("SENTINEL_ALLOWED_ORIGINS", "https://codespaces.app")
     app.dependency_overrides.clear()
     with TestClient(app) as protected_client:

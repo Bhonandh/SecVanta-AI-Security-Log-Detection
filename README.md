@@ -76,7 +76,7 @@ test -e .env || cp .env.example .env
 mkdir -p logs
 ```
 
-Edit `.env` and replace `SENTINEL_PASSWORD` with a unique password of at least
+Edit `.env` and replace `SECVANTA_PASSWORD` with a unique password of at least
 12 characters. Start the server from the repository root:
 
 ```bash
@@ -84,7 +84,7 @@ python app.py
 ```
 
 Open [http://127.0.0.1:8000](http://127.0.0.1:8000) and sign in with
-`SENTINEL_USERNAME` and `SENTINEL_PASSWORD`. Choose **Manual Analysis** to
+`SECVANTA_USERNAME` and `SECVANTA_PASSWORD`. Choose **Manual Analysis** to
 paste or upload logs, or **Live Monitoring** to follow configured files.
 The application serves the built frontend; rebuild it after frontend changes.
 
@@ -92,17 +92,17 @@ For isolated local development only, `admin` is accepted when the environment
 is explicitly set to `development`:
 
 ```bash
-SENTINEL_ENV=development SENTINEL_PASSWORD=admin python app.py
+SECVANTA_ENV=development SECVANTA_PASSWORD=admin python app.py
 ```
 
-HTTP Basic Authentication remains enabled. Do not set `SENTINEL_ENV=development`
+HTTP Basic Authentication remains enabled. Do not set `SECVANTA_ENV=development`
 on a production instance; production continues to require a password of at
 least 12 characters.
 
 ### Docker Compose
 
 With Docker and Compose installed, create `.env` from `.env.example` if it
-does not exist, set a unique `SENTINEL_PASSWORD` of at least 12 characters,
+does not exist, set a unique `SECVANTA_PASSWORD` of at least 12 characters,
 then run:
 
 ```bash
@@ -118,33 +118,36 @@ For local Docker testing only, override the environment from `.env` and bind
 the published port to loopback:
 
 ```bash
-SENTINEL_ENV=development SENTINEL_PASSWORD=admin SENTINEL_BIND_ADDRESS=127.0.0.1 \
+SECVANTA_ENV=development SECVANTA_PASSWORD=admin SECVANTA_BIND_ADDRESS=127.0.0.1 \
   docker compose up --build -d
 ```
 
 This keeps the `admin` password off external interfaces. Do not use this command
-for production. Production defaults to `SENTINEL_ENV=production` and requires
-at least 12 password characters; set `SENTINEL_BIND_ADDRESS` to the intended
+for production. Production defaults to `SECVANTA_ENV=production` and requires
+at least 12 password characters; set `SECVANTA_BIND_ADDRESS` to the intended
 host interface when deploying.
 
 ### Configuration
 
-The application loads `.env` at startup. Existing environment variables take
-precedence. Restart the application after changing configuration.
+The application loads `.env` at startup without overwriting an existing variable
+of the same name. For renamed settings, `SECVANTA_*` takes precedence over
+`SENTINEL_*` even when its value is empty or the old name is set in the shell
+and the new name is in `.env`. The legacy names remain supported when the new
+name is absent, including `SENTINEL_DEMO_MODE`. Restart after changing settings.
 
 | Variable | Purpose | Default |
 | :--- | :--- | :--- |
-| `SENTINEL_ENV` | Authentication policy; only local development accepts the exact password `admin` | `production` |
-| `SENTINEL_BIND_ADDRESS` | Host interface for the Docker-published port | `0.0.0.0` |
-| `SENTINEL_USERNAME` | HTTP Basic authentication username | `admin` |
-| `SENTINEL_PASSWORD` | Authentication password; at least 12 characters except for exact `admin` in development | Unset; protected endpoints return 503 |
-| `SENTINEL_SQLITE_FILE` | SQLite database path | `data/sentinel.db` |
+| `SECVANTA_ENV` | Authentication policy; only local development accepts the exact password `admin` | `production` |
+| `SECVANTA_BIND_ADDRESS` | Host interface for the Docker-published port | `0.0.0.0` |
+| `SECVANTA_USERNAME` | HTTP Basic authentication username | `admin` |
+| `SECVANTA_PASSWORD` | Authentication password; at least 12 characters except for exact `admin` in development | Unset; protected endpoints return 503 |
+| `SECVANTA_SQLITE_FILE` | SQLite database path | `data/sentinel.db` |
 | `SECVANTA_LIVE_LOG_DIR` | Existing allowlisted directory for live files | Unset |
-| `SENTINEL_HOST`, `SENTINEL_PORT` | Listener used by `python app.py` | `127.0.0.1`, `8000` |
-| `SENTINEL_RATE_LIMIT`, `SENTINEL_RATE_WINDOW` | Ingestion rate limit and window in seconds | `60`, `60` |
-| `SENTINEL_LOG_TIMEZONE` | IANA timezone for timezone-naive syslog timestamps | `UTC` |
-| `SENTINEL_ALLOWED_ORIGINS` | Comma-separated additional trusted origins for API mutations | Unset |
-| `SENTINEL_INCIDENT_CORRELATION_WINDOW` | Incident correlation window in minutes | `60` |
+| `SECVANTA_HOST`, `SECVANTA_PORT` | Listener used by `python app.py` | `127.0.0.1`, `8000` |
+| `SECVANTA_RATE_LIMIT`, `SECVANTA_RATE_WINDOW` | Ingestion rate limit and window in seconds | `60`, `60` |
+| `SECVANTA_LOG_TIMEZONE` | IANA timezone for timezone-naive syslog timestamps | `UTC` |
+| `SECVANTA_ALLOWED_ORIGINS` | Comma-separated additional trusted origins for API mutations | Unset |
+| `SECVANTA_INCIDENT_CORRELATION_WINDOW` | Incident correlation window in minutes | `60` |
 | `SECVANTA_AI_PROVIDER` | Unified analysis provider (`gemini` or `groq`) | `gemini` |
 | `SECVANTA_PROMPT_INJECTION_ENABLED` | Enable prompt-injection alerts (provider protections remain enabled) | `true` |
 | `SECVANTA_PROMPT_INJECTION_PATTERNS` | JSON array of additional literal phrases, maximum 100 phrases of 500 characters each | `[]` |
@@ -451,11 +454,11 @@ labels and outcomes are synthetic, not vendor-format compatibility claims.
 | PostgreSQL unauthorized successful sensitive access | `{"sql":"SELECT * FROM public.customer_secrets","object":"public.customer_secrets","sensitive":true,"status":"success","authorized":false}` |
 | PostgreSQL bulk data access | `{"sql":"SELECT * FROM public.audit_events","affected_rows":10000}` |
 
-Defaults are configurable with `SENTINEL_STRUCTURED_DETECTION_WINDOW`,
-`SENTINEL_DNS_QUERY_THRESHOLD`, `SENTINEL_DNS_TXT_QUERY_THRESHOLD`,
-`SENTINEL_DNS_NXDOMAIN_THRESHOLD`, `SENTINEL_DATABASE_FAILED_LOGIN_THRESHOLD`,
-`SENTINEL_DATABASE_BULK_ROWS_THRESHOLD`, `SENTINEL_DHCP_LEASE_MIN_SECONDS`, and
-`SENTINEL_DHCP_LEASE_MAX_SECONDS`. DHCP IP conflicts and assignment changes are
+Defaults are configurable with `SECVANTA_STRUCTURED_DETECTION_WINDOW`,
+`SECVANTA_DNS_QUERY_THRESHOLD`, `SECVANTA_DNS_TXT_QUERY_THRESHOLD`,
+`SECVANTA_DNS_NXDOMAIN_THRESHOLD`, `SECVANTA_DATABASE_FAILED_LOGIN_THRESHOLD`,
+`SECVANTA_DATABASE_BULK_ROWS_THRESHOLD`, `SECVANTA_DHCP_LEASE_MIN_SECONDS`, and
+`SECVANTA_DHCP_LEASE_MAX_SECONDS`. DHCP IP conflicts and assignment changes are
 correlated over the configured structured window. Synthetic heuristics are explainable
 indicators, not proof of compromise, and may need tuning for a real environment. An
 endpoint-isolation record is a response action and has no ATT&CK mapping.
@@ -486,8 +489,8 @@ type, including generic or simulated events.
 
 ### Multi-Engine Threat Detection
 
-Detection thresholds and windows are configurable via `SENTINEL_SSH_*` and `SENTINEL_APACHE_*` environment variables in `config.py`.
-Timezone-naive syslog timestamps use `SENTINEL_LOG_TIMEZONE` (IANA timezone, default `UTC`). Set `SENTINEL_ALLOWED_ORIGINS` to a comma-separated list of trusted origins when deploying behind a forwarded host; same-origin checks remain enabled.
+Detection thresholds and windows are configurable via `SECVANTA_SSH_*` and `SECVANTA_APACHE_*` environment variables in `config.py`.
+Timezone-naive syslog timestamps use `SECVANTA_LOG_TIMEZONE` (IANA timezone, default `UTC`). Set `SECVANTA_ALLOWED_ORIGINS` to a comma-separated list of trusted origins when deploying behind a forwarded host; same-origin checks remain enabled.
 
 | Detection Category | Capabilities |
 | :--- | :--- |
@@ -518,9 +521,31 @@ database source. Normal selects and ordinary unions do not match this rule.
 
 ### AI-Assisted Security Investigation
 
-* Optional Gemini-powered incident analysis with validated structured output and a deterministic fallback when AI is unavailable.
-* Legacy per-alert endpoint retains optional Groq compatibility.
+* Optional Gemini (default) or Groq incident and per-alert analysis with validated structured output and a deterministic fallback when unavailable.
 * Confirmed rule-based MITRE ATT&CK mappings remain strictly separate from AI-suggested mappings.
+
+### How the AI works
+
+* **Deterministic:** Rules match fixed signatures and thresholds; incident
+  correlation, risk scores, the rule/ML overlap bonus, and confirmed MITRE ATT&CK
+  mappings are computed without an LLM. The configured IP indicators in
+  `config.py` are static examples, not a current threat feed.
+* **ML:** Live SSH and Apache events are grouped into one-minute event-time
+  buckets per source IP and compared with that entity's persisted baseline.
+  The optional scikit-learn Isolation Forest combines with robust median/MAD
+  deviation; without scikit-learn, median/MAD alone is used. Feature
+  explanations compare values to baselines, not model feature attributions.
+  Entities need 20 baseline buckets by default before scoring; rule-tainted
+  and alerted buckets are excluded from learning. ML alerts have no confirmed
+  MITRE mapping.
+* **LLM:** When configured and requested, Gemini or Groq generates triage
+  explanations and suggested actions and may suggest MITRE techniques.
+  The LLM cannot change deterministic risk or confirmed mappings. Without a
+  key or on failure, the result is labelled **Rule-based fallback**.
+
+The demo baseline and evaluation are synthetic, not a measurement of
+real-world performance. Warm-up, limited per-entity history and changes in
+traffic affect results; this project makes no accuracy claims.
 
 ### Threat Intelligence Enrichment
 
@@ -632,9 +657,9 @@ straightforward way to exercise the complete application locally.
 
 ## Troubleshooting
 
-* **Login or API returns 503:** in production, set `SENTINEL_PASSWORD` to at
-  least 12 characters; local testing may explicitly use `SENTINEL_ENV=development`
-  with `SENTINEL_PASSWORD=admin`.
+* **Login or API returns 503:** in production, set `SECVANTA_PASSWORD` to at
+  least 12 characters; local testing may explicitly use `SECVANTA_ENV=development`
+  with `SECVANTA_PASSWORD=admin`.
 * **Frontend is not built:** run `npm --prefix frontend ci` followed by
   `npm --prefix frontend run build`, then reload the page.
 * **Live monitoring will not start:** create the configured live directory,

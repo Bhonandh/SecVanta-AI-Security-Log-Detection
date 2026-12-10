@@ -62,7 +62,7 @@ def test_json_storage_resolution_bulk_resolution_and_intel_upsert(isolated_store
     ],
 )
 def test_each_detection_engine_creates_expected_alert(isolated_store, detector, expected_type, logs):
-    source_ip = "198.51.100.22" if detector is engine.detect_malware_ioc else "192.0.2.40"
+    source_ip = "45.33.32.156" if detector is engine.detect_malware_ioc else "192.0.2.40"
     for event_type, status, raw_log in logs:
         username = raw_log if event_type == "ssh_login" and raw_log.startswith("user") else "operator"
         store.add_log(source_ip, event_type, username, status, raw_log)

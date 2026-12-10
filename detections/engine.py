@@ -8,7 +8,7 @@ import logging
 import re
 from urllib.parse import unquote_plus
 
-from config import settings
+from config import KNOWN_BAD_IPS, settings
 from detections.structured import structured_matches, structured_event_data
 from detections.prompt_injection import enabled as prompt_injection_enabled, matches_event
 from database.store import (
@@ -26,7 +26,7 @@ BF_WINDOW      = 2   # minutes
 PS_THRESHOLD   = 10  # port scan events in window
 PS_WINDOW      = 1
 SQLI_PATTERNS = [
-    r'union\s+select', r"(?:'|%27)\s*(?:or|and)\b", r'\bselect\b.{0,50}\bfrom\b',
+    r'union\s+select', r"(?:'|%27)\s*(?:or|and)\b",
     r'\b(?:drop|insert|update|delete)\s+(?:table|into)\b', r'(?:sleep|benchmark)\s*\(',
 ]
 XSS_PATTERNS = [
@@ -35,14 +35,6 @@ XSS_PATTERNS = [
 ]
 EXFIL_BYTES    = 5_000_000  # 5MB in single session = suspicious
 PRIV_ESC_CMDS  = ["sudo su", "chmod +s", "chown root", "/etc/sudoers", "passwd root", "visudo"]
-
-# Known malicious IPs (extend from threat feeds in production)
-KNOWN_BAD_IPS = {
-    "45.33.32.156", "198.51.100.22", "203.0.113.99",
-    "91.108.4.0",   "141.98.10.0",  "185.220.101.0",
-    "5.188.206.0",  "193.32.162.0", "80.82.77.0",
-    "23.129.64.0",  "162.247.74.0", "199.87.154.0",
-}
 
 def _unique_event_records(logs):
     """Return stable event records without duplicate ingested lines."""

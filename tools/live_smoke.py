@@ -14,7 +14,7 @@ from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from config import settings
+from config import get_env, settings
 
 
 class SmokeTestError(RuntimeError):
@@ -206,12 +206,12 @@ def main(argv: list[str] | None = None) -> int:
         default=os.getenv("SECVANTA_BASE_URL", "http://127.0.0.1:8000"),
         help="Application base URL (default: SECVANTA_BASE_URL or localhost)",
     )
-    parser.add_argument("--username", default=os.getenv("SENTINEL_USERNAME"))
-    parser.add_argument("--password", default=os.getenv("SENTINEL_PASSWORD"))
+    parser.add_argument("--username", default=get_env("USERNAME"))
+    parser.add_argument("--password", default=get_env("PASSWORD"))
     parser.add_argument("--timeout", type=float, default=45, help="Seconds to wait for each scenario")
     args = parser.parse_args(argv)
     if not args.username or not args.password:
-        parser.error("provide --username/--password or set SENTINEL_USERNAME/SENTINEL_PASSWORD")
+        parser.error("provide --username/--password or set SECVANTA_USERNAME/SECVANTA_PASSWORD")
     if args.timeout <= 0:
         parser.error("--timeout must be positive")
 

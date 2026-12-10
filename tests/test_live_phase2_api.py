@@ -39,6 +39,7 @@ def test_phase2_endpoints_require_auth(isolated_store, monkeypatch):
 
 def test_ml_status_and_demo_seed_gating_persist(client, monkeypatch):
     monkeypatch.delenv("SECVANTA_DEMO_MODE", raising=False)
+    monkeypatch.delenv("SENTINEL_DEMO_MODE", raising=False)
     monkeypatch.setattr(live_ml._core, "_model", lambda: None)
     initial = client.get("/api/live/ml/status").json()
     assert initial["model"] == "mad_fallback" and initial["demo_mode"] is False
