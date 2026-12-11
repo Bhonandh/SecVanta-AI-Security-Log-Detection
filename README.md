@@ -168,6 +168,11 @@ name is absent, including `SENTINEL_DEMO_MODE`. Restart after changing settings.
 | `SECVANTA_TRUSTED_PROXY` | Trust `X-Forwarded-Proto` when validating mutation request origins | `false` |
 | `SECVANTA_INCIDENT_CORRELATION_WINDOW` | Incident correlation window in minutes | `60` |
 | `SECVANTA_AI_PROVIDER` | Unified analysis provider (`gemini` or `groq`) | `gemini` |
+| `SECVANTA_WEBHOOK_URL` | Optional HTTPS incident notification endpoint | Unset (off) |
+| `SECVANTA_WEBHOOK_MIN_SEVERITY` | Minimum incident severity to notify | `HIGH` |
+| `SECVANTA_WEBHOOK_SECRET` | Optional HMAC-SHA256 signing secret | Unset |
+| `SECVANTA_WEBHOOK_FORMAT` | Webhook payload format (`generic` or plain-text Slack) | `generic` |
+| `SECVANTA_PUBLIC_URL` | Optional dashboard base URL used for incident links | Unset |
 | `SECVANTA_PROMPT_INJECTION_ENABLED` | Enable prompt-injection alerts (provider protections remain enabled) | `true` |
 | `SECVANTA_PROMPT_INJECTION_PATTERNS` | JSON array of additional literal phrases, maximum 100 phrases of 500 characters each | `[]` |
 | `SECVANTA_DEMO_MODE` | Enables operator-selected synthetic baseline seeding | `false` |
@@ -205,6 +210,9 @@ data. Limit access to the database, log directory, and exports. Optional AI
 and intelligence providers send relevant investigation data to external services
 when enabled; review their
 privacy policies before configuring keys. Do not commit `.env` or credentials.
+Outbound incident notification configuration, payload boundaries, delivery
+behavior, and signature verification are documented in
+[the webhook guide](docs/WEBHOOKS.md).
 
 ---
 

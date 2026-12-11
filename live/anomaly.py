@@ -8,9 +8,11 @@ from ai_engine.anomaly import AnomalyCore
 from ai_engine.triage import enqueue as enqueue_triage
 from database import store
 from incidents.service import correlate_alerts
+from notifications.webhook import enqueue_notifications
 
 ML_COOLDOWN_MINUTES = 5
 _drain_lock = threading.Lock()
+_notification_context = threading.local()
 _core = AnomalyCore()
 
 
@@ -53,6 +55,9 @@ def rule_windows(alerts):
 
 
 def _publish(batch_id, result):
+    notification_events = getattr(_notification_context, "events", None)
+    if notification_events is None:
+        notification_events = []
     store.save_live_ml_score(result)
     if not result["anomalous"]:
         return
@@ -77,7 +82,9 @@ def _publish(batch_id, result):
         detection_source="ml",
     )
     existing_ids = {item["id"] for item in store.get_incidents(limit=1000)}
-    incidents = correlate_alerts([alert])
+    incidents = correlate_alerts(
+        [alert], notification_events=notification_events,
+    )
     relation = "existing" if incidents and incidents[0]["id"] in existing_ids else "new"
     store.link_analysis_alert(batch_id, alert["id"], relation)
     for incident in incidents:
@@ -87,21 +94,28 @@ def _publish(batch_id, result):
 
 def drain():
     """Consume committed live work and recover pending buckets after restart."""
+    notification_events = []
     with _drain_lock:
-        while (job := store.next_live_ml_job()) is not None:
-            def staged(late_count):
-                if late_count:
-                    store.add_live_ingestion_event(
-                        job["path"], "ml_late_event",
-                        f"{late_count} event(s) arrived after their anomaly bucket closed; "
-                        "the events remain in the log store but were not scored",
-                    )
-                store.finish_live_ml_job(job["id"])
+        _notification_context.events = notification_events
+        try:
+            while (job := store.next_live_ml_job()) is not None:
+                def staged(late_count):
+                    if late_count:
+                        store.add_live_ingestion_event(
+                            job["path"], "ml_late_event",
+                            f"{late_count} event(s) arrived after their anomaly bucket closed; "
+                            "the events remain in the log store but were not scored",
+                        )
+                    store.finish_live_ml_job(job["id"])
 
-            _core.process(
-                job["events"], rule_windows=job["windows"], skip_late=True, retract_rules=True,
-                on_staged=staged, on_closed=lambda result: _publish(job["batch_id"], result),
-            )
-        if store.has_pending_ml_events():
-            batch_id = store.live_batch()["id"]
-            _core.process(on_closed=lambda result: _publish(batch_id, result))
+                _core.process(
+                    job["events"], rule_windows=job["windows"], skip_late=True, retract_rules=True,
+                    on_staged=staged,
+                    on_closed=lambda result: _publish(job["batch_id"], result),
+                )
+            if store.has_pending_ml_events():
+                batch_id = store.live_batch()["id"]
+                _core.process(on_closed=lambda result: _publish(batch_id, result))
+        finally:
+            del _notification_context.events
+    enqueue_notifications(notification_events)

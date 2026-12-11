@@ -3,6 +3,7 @@ import hashlib
 
 from config import settings
 from database import store
+from notifications.webhook import notification_snapshot, severity_rank
 
 SEVERITY_BASE = {"CRITICAL": 80, "HIGH": 60, "MEDIUM": 40, "LOW": 20}
 CORRELATION_MINUTES = settings.incident_correlation_window
@@ -83,7 +84,7 @@ def _incident_id(alert):
     return "INC-" + hashlib.sha256(seed.encode()).hexdigest()[:12].upper()
 
 
-def correlate_alerts(alerts, window_minutes=CORRELATION_MINUTES):
+def correlate_alerts(alerts, window_minutes=CORRELATION_MINUTES, notification_events=None):
     """Attach new alerts to the nearest active incident sharing entities in time."""
     correlated = []
     for alert in alerts:
@@ -101,6 +102,7 @@ def correlate_alerts(alerts, window_minutes=CORRELATION_MINUTES):
                 candidates.append((len(shared), candidate))
         candidates.sort(key=lambda item: (-item[0], item[1]["created_at"]))
 
+        is_new = False
         if alert.get("_updated_existing") and alert.get("incident_id"):
             incident = store.get_incident(alert["incident_id"])
         elif candidates:
@@ -111,6 +113,15 @@ def correlate_alerts(alerts, window_minutes=CORRELATION_MINUTES):
                 "status": "New", "created_at": store.now_ts(), "first_seen": timestamp,
                 "last_seen": timestamp, "risk_score": 0,
             }
+            is_new = True
+        previous_severity = incident.get("severity") if incident else None
+        if incident is None:
+            incident = {
+                "id": _incident_id(alert), "title": f"{alert.get('alert_type', 'Security').replace('_', ' ').title()} activity",
+                "status": "New", "created_at": store.now_ts(), "first_seen": timestamp,
+                "last_seen": timestamp, "risk_score": 0,
+            }
+            is_new = True
         linked_ids = {item["id"] for item in incident.get("alerts", [])}
         linked_ids.add(alert["id"])
         all_alerts = [store.get_alert(alert_id) for alert_id in sorted(linked_ids)]
@@ -131,6 +142,14 @@ def correlate_alerts(alerts, window_minutes=CORRELATION_MINUTES):
             "first_seen": first_seen, "last_seen": last_seen,
             "updated_at": store.now_ts(), "mitre": [list(value) for value in mitre],
         })
-        correlated.append(store.create_incident(incident, sorted(linked_ids)))
+        persisted = store.create_incident(incident, sorted(linked_ids))
+        correlated.append(persisted)
+        if notification_events is not None and (
+            is_new or severity_rank(severity) > severity_rank(previous_severity)
+        ):
+            notification_events.append(notification_snapshot({
+                **persisted,
+                "alerts": all_alerts,
+            }))
     # Return unique incidents in input alert order.
     return list({incident["id"]: incident for incident in correlated}.values())

@@ -11,6 +11,7 @@ import sqlite3
 import sys
 import threading
 import time
+from contextvars import ContextVar
 from bisect import bisect_right
 from datetime import datetime, timezone
 from typing import Literal
@@ -50,6 +51,14 @@ from collectors.structured import parse_structured_log_text
 from collectors.mixed import parse_mixed_log_text, StructuredFormats
 from live.service import LiveManager
 from live.anomaly import drain as drain_live_anomalies, rule_windows, status as ml_status, seed_baseline
+from notifications.webhook import (
+    WebhookConfig,
+    WebhookDeliveryError,
+    WebhookWorker,
+    enqueue_notifications,
+    set_active_worker,
+    severity_rank,
+)
 
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 DEFAULT_MAX_REQUEST_BODY_BYTES = 6 * 1024 * 1024
@@ -69,6 +78,7 @@ _AUTH_LOCKOUT_SECONDS = 60
 _AUTH_FAILURE_MAX_KEYS = 4096
 logger = logging.getLogger(__name__)
 RETENTION_INTERVAL_SECONDS = 24 * 60 * 60
+_notification_events_context = ContextVar("notification_events", default=None)
 
 
 class RequestBodyLimitMiddleware:
@@ -443,8 +453,11 @@ def _process_analysis(source, source_type, name):
     )
 
 
-def _detect_batch(batch_id, timestamps, new_event_ids=None, rule_alerts=None):
+def _detect_batch(batch_id, timestamps, new_event_ids=None, rule_alerts=None,
+                  notification_events=None):
     correlated = {}
+    if notification_events is None:
+        notification_events = _notification_events_context.get()
     if not timestamps:
         return correlated
     new_times = sorted(store._timestamp_epoch(value) for value in timestamps)
@@ -467,7 +480,9 @@ def _detect_batch(batch_id, timestamps, new_event_ids=None, rule_alerts=None):
                 if rule_alerts is not None:
                     rule_alerts.append(alert)
                 existing_ids = {item["id"] for item in store.get_incidents(limit=1000)}
-                incidents = correlate_alerts([alert])
+                incidents = correlate_alerts(
+                    [alert], notification_events=notification_events,
+                )
                 correlated.update({incident["id"]: incident for incident in incidents})
                 relation = "existing" if incidents and incidents[0]["id"] in existing_ids else "new"
                 store.link_analysis_alert(batch_id, alert["id"], relation)
@@ -482,6 +497,7 @@ def _process_analysis_events(events, source_type, name, lines_read, errors, igno
                              input_text="", line_results=None, source_counts=None, live_checkpoint=None):
     line_results = line_results or []
     source_counts = source_counts or {}
+    notification_events = []
     with _ingest_lock, store.atomic():
         if live_checkpoint is None:
             batch_id = store.create_analysis_batch(
@@ -532,18 +548,29 @@ def _process_analysis_events(events, source_type, name, lines_read, errors, igno
         if live_checkpoint is None:
             store.finish_analysis_batch(batch_id, ingested, duplicates)
             store.save_analysis_lines(batch_id, line_results, source_counts)
-            correlated = _detect_batch(batch_id, timestamps)
+            token = _notification_events_context.set(notification_events)
+            try:
+                correlated = _detect_batch(batch_id, timestamps)
+            finally:
+                _notification_events_context.reset(token)
             batch = store.get_analysis_batch(batch_id)
         else:
             store.append_live_batch(batch_id, lines_read, ingested, duplicates, ignored, errors, source_counts)
             store.save_analysis_lines(batch_id, line_results, None)
             store.save_live_checkpoint(**live_checkpoint, batch_id=batch_id, start_line=start_line, count=lines_read)
             rule_alerts = []
-            correlated = _detect_batch(batch_id, timestamps, new_event_ids, rule_alerts)
+            token = _notification_events_context.set(notification_events)
+            try:
+                correlated = _detect_batch(
+                    batch_id, timestamps, new_event_ids, rule_alerts,
+                )
+            finally:
+                _notification_events_context.reset(token)
             store.enqueue_live_ml(batch_id, new_events, rule_windows(rule_alerts),
                                   live_checkpoint["display_path"])
             batch = {"id": batch_id, "lines_read": lines_read, "ingested": ingested,
                      "duplicates": duplicates, "errors": errors}
+    enqueue_notifications(notification_events)
     _enrich_incidents(correlated.values())
     if live_checkpoint is not None:
         drain_live_anomalies()
@@ -560,6 +587,7 @@ def _process_ingestion(source, parser_type):
 
 @asynccontextmanager
 async def lifespan(_app):
+    notification_config = WebhookConfig.from_env()
     _warn_multiple_workers()
     store.get_stats()
     retention_days = store.retention_days()
@@ -578,9 +606,13 @@ async def lifespan(_app):
     correlate_alerts(store.get_alerts(resolved=False, limit=1000))
     manager = LiveManager()
     worker = TriageWorker()
+    notification_worker = WebhookWorker(notification_config)
     _app.state.live = manager
     _app.state.triage = worker
+    _app.state.webhook_worker = notification_worker
+    set_active_worker(notification_worker)
     worker.start()
+    notification_worker.start()
     try:
         await manager.restore()
         yield
@@ -594,7 +626,13 @@ async def lifespan(_app):
             try:
                 await manager.stop(persist=False)
             finally:
-                await run_in_threadpool(worker.stop)
+                try:
+                    await run_in_threadpool(worker.stop)
+                finally:
+                    try:
+                        await run_in_threadpool(notification_worker.stop)
+                    finally:
+                        set_active_worker(None)
 
 
 async def _retention_loop(days, stop_event, thread_stop):
@@ -754,27 +792,53 @@ async def live_config(body: LiveConfig, request: Request):
     return {"files": config["files"], "ai_auto": config["ai_auto"]}
 
 
+def _include_notification_status(status, request):
+    status["notifications"] = request.app.state.webhook_worker.status()
+    return status
+
+
 @api.post("/live/start")
 async def live_start(request: Request):
     try:
         await request.app.state.live.start()
     except (ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return await request.app.state.live.status()
+    return _include_notification_status(
+        await request.app.state.live.status(), request,
+    )
 
 
 @api.post("/live/stop")
 async def live_stop(request: Request):
     await request.app.state.live.stop()
-    return await request.app.state.live.status()
+    return _include_notification_status(
+        await request.app.state.live.status(), request,
+    )
 
 
 @api.get("/live/status")
 async def live_status(request: Request):
     try:
-        return await request.app.state.live.status()
+        return _include_notification_status(
+            await request.app.state.live.status(), request,
+        )
     except (ValueError, OSError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@api.post("/notifications/test")
+async def notifications_test(request: Request):
+    _check_manual_analysis_rate(request.client.host if request.client else "unknown")
+    worker = request.app.state.webhook_worker
+    try:
+        outcome = await run_in_threadpool(worker.send_test)
+    except WebhookDeliveryError as exc:
+        if exc.error_class == "NotConfigured":
+            raise HTTPException(status_code=503, detail="Webhook notifications are not configured") from exc
+        raise HTTPException(status_code=502, detail="Webhook test delivery could not be queued") from exc
+    except TimeoutError as exc:
+        raise HTTPException(status_code=504, detail="Webhook test delivery timed out") from exc
+    return outcome.as_dict()
 
 
 @api.get("/live/feed")
@@ -1212,9 +1276,14 @@ def incident_update(incident_id: str, body: IncidentUpdate, user: str = Depends(
     changes = body.model_dump(exclude_unset=True)
     if changes.get("status") == "False Positive" and not changes.get("false_positive_reason"):
         raise HTTPException(status_code=422, detail="A reason is required for False Positive status")
+    previous = store.get_incident(incident_id)
+    if not previous:
+        raise HTTPException(status_code=404, detail="Incident not found")
     incident = store.update_incident(incident_id, actor=user, **changes)
     if not incident:
         raise HTTPException(status_code=404, detail="Incident not found")
+    if severity_rank(incident.get("severity")) > severity_rank(previous.get("severity")):
+        enqueue_notifications([incident])
     return incident
 
 

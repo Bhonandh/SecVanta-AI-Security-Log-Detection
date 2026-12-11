@@ -10,6 +10,14 @@ export default function LiveSettings({ status, mlStatus, aiStatus, onSave, onTog
   const [dirty, setDirty] = useState(false);
   const [saved, setSaved] = useState(false);
   const running = Boolean(status?.running);
+  const notificationStatus = status?.notifications;
+  const lastDelivery = notificationStatus?.last_delivery;
+  const deliverySummary = lastDelivery
+    ? `Last delivery: ${lastDelivery.status}${lastDelivery.status_code
+      ? ` · HTTP ${lastDelivery.status_code}` : lastDelivery.error_class
+        ? ` · ${lastDelivery.error_class}` : ''} · ${lastDelivery.attempt_count} ${
+      lastDelivery.attempt_count === 1 ? 'attempt' : 'attempts'}`
+    : 'Last delivery: None recorded';
 
   useEffect(() => {
     if (!dirty) setFiles(configuredFiles(status));
@@ -106,6 +114,21 @@ export default function LiveSettings({ status, mlStatus, aiStatus, onSave, onTog
           <li>ML pending events: {status.storage.row_counts?.ml_pending_events ?? 0}</li>
         </ul>
       </> : <p>Storage status unavailable.</p>}
+    </section>
+    <section className="live-panel live-webhook-status">
+      <header className="live-panel-heading"><div><p>OUTBOUND DELIVERY</p><h2>Incident notifications</h2></div>
+        <span>Read-only status</span></header>
+      {notificationStatus ? <>
+        <p>{notificationStatus.configured
+          ? `Configured (${notificationStatus.host || 'host unavailable'})`
+          : 'Not configured'}</p>
+        <p>{deliverySummary}</p>
+        {lastDelivery?.updated_at && <p>Last delivery time: {lastDelivery.updated_at}</p>}
+        <p>Sent: {notificationStatus.counters?.sent ?? 0}
+          {' · '}Failed: {notificationStatus.counters?.failed ?? 0}
+          {' · '}Dropped: {notificationStatus.counters?.dropped ?? 0}
+          {' · '}Queued: {notificationStatus.counters?.queued ?? 0}</p>
+      </> : <p>Notification status unavailable.</p>}
     </section>
   </div>;
 }

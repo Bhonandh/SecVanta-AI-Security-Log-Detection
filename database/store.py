@@ -143,6 +143,23 @@ CREATE TABLE IF NOT EXISTS ai_triage_cache (
     cache_key TEXT PRIMARY KEY, result_json TEXT NOT NULL, created_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS ai_triage_attempts (id INTEGER PRIMARY KEY, attempted_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+    id INTEGER PRIMARY KEY,
+    incident_id TEXT,
+    severity TEXT,
+    is_test INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    status_code INTEGER,
+    error_class TEXT,
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_webhook_delivery_dedupe
+    ON webhook_deliveries(incident_id, severity)
+    WHERE is_test=0 AND incident_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_webhook_delivery_status
+    ON webhook_deliveries(updated_at, id);
 CREATE TABLE IF NOT EXISTS intel (
     id INTEGER PRIMARY KEY, ip_address TEXT NOT NULL UNIQUE,
     is_malicious INTEGER, reputation_score INTEGER,
@@ -1662,4 +1679,88 @@ def get_retention_status(days=None):
         'row_counts': row_counts,
         'retention_days': days,
         'last_run_at': last_run['value'] if last_run else None,
+    }
+
+
+def create_webhook_delivery(
+    incident_id=None,
+    severity=None,
+    *,
+    is_test=False,
+    status='queued',
+    status_code=None,
+    error_class=None,
+    attempt_count=0,
+):
+    now = datetime.now(timezone.utc).isoformat()
+    with _db() as conn:
+        cursor = conn.execute(
+            """INSERT OR IGNORE INTO webhook_deliveries
+               (incident_id, severity, is_test, status, status_code, error_class,
+                attempt_count, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                incident_id, severity, int(is_test), status, status_code,
+                error_class, attempt_count, now, now,
+            ),
+        )
+        return cursor.lastrowid if cursor.rowcount else None
+
+
+def update_webhook_delivery(
+    delivery_id,
+    *,
+    status,
+    status_code=None,
+    error_class=None,
+    attempt_count=0,
+):
+    now = datetime.now(timezone.utc).isoformat()
+    with _db() as conn:
+        conn.execute(
+            """UPDATE webhook_deliveries
+               SET status=?, status_code=?, error_class=?, attempt_count=?, updated_at=?
+               WHERE id=?""",
+            (status, status_code, error_class, attempt_count, now, delivery_id),
+        )
+
+
+def increment_webhook_dropped_counter():
+    with _db() as conn:
+        conn.execute(
+            """INSERT INTO meta(key, value) VALUES ('webhook_dropped_total', '1')
+               ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER) + 1""",
+        )
+
+
+def get_webhook_delivery_status():
+    with _db() as conn:
+        counts = {
+            row['status']: row['count']
+            for row in conn.execute(
+                'SELECT status, COUNT(*) AS count FROM webhook_deliveries GROUP BY status',
+            )
+        }
+        last = conn.execute(
+            """SELECT incident_id, severity, is_test, status, status_code,
+                      error_class, attempt_count, updated_at
+               FROM webhook_deliveries ORDER BY updated_at DESC, id DESC LIMIT 1""",
+        ).fetchone()
+        dropped_total = conn.execute(
+            "SELECT value FROM meta WHERE key='webhook_dropped_total'",
+        ).fetchone()
+    last_delivery = dict(last) if last else None
+    if last_delivery is not None:
+        last_delivery['is_test'] = bool(last_delivery['is_test'])
+    return {
+        'last_delivery': last_delivery,
+        'counters': {
+            'sent': counts.get('sent', 0),
+            'failed': counts.get('failed', 0),
+            'dropped': max(
+                counts.get('dropped', 0),
+                int(dropped_total['value']) if dropped_total else 0,
+            ),
+            'queued': counts.get('queued', 0),
+        },
     }
