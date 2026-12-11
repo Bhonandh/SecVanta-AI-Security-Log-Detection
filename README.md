@@ -122,6 +122,12 @@ building; for a direct build, run
 defaults to `1`. Non-Docker installs remain ML-optional: `requirements.txt`
 does not install scikit-learn, while `requirements-ml.txt` opts in.
 
+For a destructive, clean demo reset, see [the demo guide](docs/DEMO.md) and
+[`scripts/demo_reset.sh`](scripts/demo_reset.sh). The script requires `.env`,
+prints only sanitized configuration, and asks you to type `RESET` before
+`docker compose down -v` removes the SQLite and live-log volumes. It seeds the
+synthetic Apache baseline only when `SECVANTA_DEMO_MODE` is exactly `1`.
+
 For local Docker testing only, override the environment from `.env` and bind
 the published port to loopback:
 
