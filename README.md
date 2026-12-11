@@ -113,6 +113,14 @@ Open [http://127.0.0.1:8000](http://127.0.0.1:8000). Compose stores SQLite
 data and live logs in separate named volumes. `docker compose down` stops the
 service without removing those volumes. The container uses one application
 worker and listens on all container interfaces; restrict host access as needed.
+Docker builds install `requirements-ml.txt` by default, so
+`GET /api/live/ml/status` reports `isolation_forest` when the image starts.
+Set the build argument `SECVANTA_WITH_ML=0` to omit scikit-learn and use the
+MAD fallback instead. For Compose, put `SECVANTA_WITH_ML=0` in `.env` before
+building; for a direct build, run
+`docker build --build-arg SECVANTA_WITH_ML=0 -t secvanta:no-ml .`. The argument
+defaults to `1`. Non-Docker installs remain ML-optional: `requirements.txt`
+does not install scikit-learn, while `requirements-ml.txt` opts in.
 
 For local Docker testing only, override the environment from `.env` and bind
 the published port to loopback:
@@ -145,8 +153,12 @@ name is absent, including `SENTINEL_DEMO_MODE`. Restart after changing settings.
 | `SECVANTA_LIVE_LOG_DIR` | Existing allowlisted directory for live files | Unset |
 | `SECVANTA_HOST`, `SECVANTA_PORT` | Listener used by `python app.py` | `127.0.0.1`, `8000` |
 | `SECVANTA_RATE_LIMIT`, `SECVANTA_RATE_WINDOW` | Ingestion rate limit and window in seconds | `60`, `60` |
+| `SECVANTA_MAX_REQUEST_BODY_BYTES` | Maximum request body size across all routes | `6 MiB` |
+| `SECVANTA_MAX_UPSTREAM_RESPONSE_BYTES` | Maximum body read from AI and threat-intelligence providers | `1 MiB` |
+| `SECVANTA_MANUAL_ANALYSIS_RATE_LIMIT`, `SECVANTA_MANUAL_ANALYSIS_RATE_WINDOW` | Shared per-client limit for manual alert/incident analysis and intel lookups | `10`, `60` seconds |
 | `SECVANTA_LOG_TIMEZONE` | IANA timezone for timezone-naive syslog timestamps | `UTC` |
 | `SECVANTA_ALLOWED_ORIGINS` | Comma-separated additional trusted origins for API mutations | Unset |
+| `SECVANTA_TRUSTED_PROXY` | Trust `X-Forwarded-Proto` when validating mutation request origins | `false` |
 | `SECVANTA_INCIDENT_CORRELATION_WINDOW` | Incident correlation window in minutes | `60` |
 | `SECVANTA_AI_PROVIDER` | Unified analysis provider (`gemini` or `groq`) | `gemini` |
 | `SECVANTA_PROMPT_INJECTION_ENABLED` | Enable prompt-injection alerts (provider protections remain enabled) | `true` |
@@ -168,6 +180,11 @@ local network or TLS termination; Basic credentials are not encrypted by
 HTTP itself. Mutation requests with an `Origin` are checked against the host
 or the configured allowlist. The public `/api/health` endpoint requires no
 credentials. This prototype is not a hardened multi-user production service.
+Origin checks compare scheme, host, and effective port. Set
+`SECVANTA_TRUSTED_PROXY=true` only when SecVanta is behind a trusted reverse
+proxy that overwrites `X-Forwarded-Proto`; otherwise that header is ignored.
+Manual alert analysis, incident analysis, and IP-intelligence lookups share a
+per-client rate limit. Their existing HTTP methods are unchanged.
 
 Original log lines, findings, incidents, and live checkpoints are stored in
 SQLite and can contain sensitive data; generated reports can contain the same
@@ -211,10 +228,11 @@ use a five-minute per-IP cooldown. An incident gets one 10-point risk bonus
 when a rule and ML alert share an IP or username within the correlation window;
 the existing distinct-detection bonus also applies and the total remains capped
 at 100. The model warms up per source and IP from clean one-minute event-time
-buckets. Installing `requirements-ml.txt` enables IsolationForest; otherwise
-the robust median/MAD fallback is used. Late events stay in the log store but
-are not scored if their anomaly bucket has closed; an ingestion notice records
-this. Rule evidence arriving later removes affected buckets from the baseline.
+buckets. Non-Docker installs can add `requirements-ml.txt` to enable
+IsolationForest; otherwise the robust median/MAD fallback is used. Late events
+stay in the log store but are not scored if their anomaly bucket has closed; an
+ingestion notice records this. Rule evidence arriving later removes affected
+buckets from the baseline.
 Automatic incident triage is off by default. To enable or disable it without
 reconfiguring files, send `PUT /api/live/config` with `{"ai_auto": true}` or
 `{"ai_auto": false}`. When enabled with a provider key, incident details and
@@ -619,9 +637,11 @@ curl --user admin 'http://127.0.0.1:8000/api/analysis?source=ssh' \
   -d '{"text":"2026-01-02T03:04:05Z host sshd[1000]: Failed password for admin from 192.0.2.1 port 50000 ssh2"}'
 ```
 
-Upload requests are limited to 5 MiB. A single failure is not expected to
-trigger the default brute-force threshold; use current event timestamps and
-enough distinct lines when testing window-based rules.
+Uploaded log/paste payloads are limited to 5 MiB, and all HTTP request bodies
+have a global 6 MiB cap (configurable with `SECVANTA_MAX_REQUEST_BODY_BYTES`).
+A single failure is not expected to trigger the default brute-force threshold;
+use current event timestamps and enough distinct lines when testing
+window-based rules.
 
 ## Development and tests
 

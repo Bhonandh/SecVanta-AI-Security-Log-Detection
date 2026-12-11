@@ -1,6 +1,9 @@
 services:
   sentinelai:
-    build: .
+    build:
+      context: .
+      args:
+        SECVANTA_WITH_ML: ${SECVANTA_WITH_ML:-1}
     ports:
       - "${SECVANTA_BIND_ADDRESS-${SENTINEL_BIND_ADDRESS-0.0.0.0}}:8000:8000"
     environment:

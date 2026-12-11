@@ -2,47 +2,27 @@
 
 ## Summary
 
-Read-only audit of the repository at `e191bdd` (`Phase2f`). No application,
-test, dependency, or configuration files were changed; no commit was made.
-The only repository change from this audit is this document.
+Initial read-only audit of the repository at `e191bdd` (`Phase2f`). Since then,
+12 of the 15 findings have been fixed in user-requested batches. No commit was
+made.
 
-| Severity | Findings |
+| Severity | Open findings |
 |---|---:|
 | CRITICAL | 0 |
-| HIGH | 1 |
-| MEDIUM | 7 |
-| LOW | 7 |
+| HIGH | 0 |
+| MEDIUM | 1 |
+| LOW | 2 |
 | INFO | 0 |
 
-### Top 10 risks
+### Remaining risks
 
-1. The legacy `SENTINEL_LIVE_LOG_DIR` name is not honored by the live tailer,
-   live status, or simulator, despite the compatibility requirement. A legacy
-   deployment cannot start live monitoring.
-2. The generic `/api/ingest` request has no overall body-size limit. A 6 MiB
-   authenticated request with an unknown field returned a 6.29 MB validation
-   response containing the submitted value.
-3. Authentication lockout state is retained in an unbounded in-memory map
-   keyed by source IP and arbitrary username. Rotating usernames avoids the
-   per-key lockout and grows the map.
-4. Manual alert/incident AI analysis and threat-intel lookups do not use the
-   app's request rate limiter; repeated authenticated calls can consume
-   provider capacity or API quota.
-5. Gemini, Groq, VirusTotal, and AbuseIPDB response bodies are read without a
-   size cap. Their socket timeouts do not cap response memory.
-6. Logs, analysis batches/evidence, and live ingestion events have no
+1. Logs, analysis batches/evidence, and live ingestion events have no
    application retention policy, so continuous ingestion can grow the
-   persistent SQLite database until storage is exhausted.
-7. One unterminated log line larger than 256 KiB raises from the tailer and
-   stops the live worker; monitoring remains stopped until restarted.
-8. Docker Compose passes a Groq API key but not `SECVANTA_AI_PROVIDER` or
-   `GROQ_MODEL`, so a Compose deployment cannot select Groq through those
-   documented environment variables.
-9. The state-changing request origin check compares the origin's authority
-   with `Host`, but not its scheme. A same-authority HTTP/HTTPS scheme mismatch
-   was accepted in a direct request probe; a browser exploit was not verified.
-10. Live polling retries every two seconds after errors rather than backing
-    off, increasing unnecessary traffic during a prolonged outage.
+   persistent SQLite database until storage is exhausted (AUD-06).
+2. Python dependencies remain open-ended and Docker base-image tags are not
+   pinned (AUD-12).
+3. Historical commits contain inconsistent author-name variants and
+   Co-authored-by trailers (AUD-13); preserve history and avoid adding more.
 
 ## Findings
 
@@ -53,19 +33,19 @@ production environment.
 | ID | Severity | Area | Evidence | Reproduction | Impact | Proposed fix | Effort |
 |---|---|---|---|---|---|---|---|
 | AUD-01 (FIXED: `test_tailer_accepts_legacy_live_directory_and_prefers_secventa_name`, `test_live_service_uses_live_directory_alias_precedence`, `test_simulator_uses_legacy_live_directory_when_current_name_is_unset`) | HIGH | Config compatibility | `config.py:13-18`; `live/tailer.py:74-80`; `live/service.py:97-102`; `tools/simulate_logs.py:179-182` | Set only `SENTINEL_LIVE_LOG_DIR=/tmp/logs`, unset `SECVANTA_LIVE_LOG_DIR`, then construct `LogTailer([], root=None)`. It raises `ValueError: SECVANTA_LIVE_LOG_DIR is not configured`. | Breaks live monitoring for an explicitly supported legacy environment name; Phase 2 item F requires old names to remain honored. | Use `config.get_env("LIVE_LOG_DIR")` consistently in the tailer, service, and simulator. | S |
-| AUD-02 | MEDIUM | Request limits / error output | `app.py:62-95` (middleware allowlist excludes `/api/ingest`); `app.py:220-227` (`extra="forbid"`); `app.py:531-533` (validation details returned) | With valid Basic auth, POST a JSON object to `/api/ingest` containing a 6 MiB unknown `padding` field. Observed HTTP 422 and a 6,291,598-byte response echoing the submitted padding. A request without auth returned 401. | Authenticated clients can make the app buffer and reflect requests larger than the documented 5 MiB limit; response/body memory amplification is possible. | Add a global request-body cap, include every body route in the streamed limit middleware, and omit raw `input` values from validation errors. | S |
-| AUD-03 | MEDIUM | Authentication / resource limits | `app.py:54-57`; `app.py:116-153`; `app.py:160-168` | Send failed Basic-auth requests to a protected route using many unique usernames from one source IP. Each username creates a separate `_auth_failures` key; entries are removed on successful auth or a later retry of that same key, not by a global expiry sweep. | An unauthenticated client can bypass the per-username 10-failure lockout by rotating names and grow process memory with retained keys. No global authentication-attempt limit bounds this map. | Enforce a per-IP/global auth rate limit and expire/cap stale lockout entries. | M |
-| AUD-04 | MEDIUM | Provider abuse / rate limits | `app.py:915-923`; `app.py:998-1001`; `app.py:1080-1090`; rate-limited paths at `app.py:706-709`, `app.py:925-950` | With valid credentials, repeatedly call `GET /api/alerts/{id}/analyze`, `POST /api/incidents/{id}/analyze`, or query distinct public IPs at `/api/intel/{ip}`. These handlers do not call `_check_rate`. | Manual calls bypass the automatic-triage six-per-minute limit and can trigger repeated paid LLM requests or threat-intelligence quota use. Intel caching only helps for the same recently checked IP. | Apply a bounded per-client limit to manual analysis and intel endpoints; use POST for the analysis endpoint that persists a result. | M |
-| AUD-05 | MEDIUM | Outbound response handling | `ai_engine/providers.py:214-215`, `246-247`; `intelligence/intel.py:17-24` | Mock a provider/intel HTTP response with a very large body and call the corresponding parser; each path calls `response.read()` with no maximum. | A large or malformed upstream response can consume unbounded process memory. HTTPS fixed hosts and an 8-second socket timeout do not impose a response-size or total-duration cap. | Read a bounded number of bytes, reject oversized `Content-Length` where available, and handle truncation explicitly. | M |
+| AUD-02 (FIXED: `test_global_request_limit_covers_generic_ingest`, `test_request_body_limit_counts_streamed_chunks_without_content_length`, `test_validation_responses_omit_raw_input_values`) | MEDIUM | Request limits / error output | `app.py:71-131`, `617-626`; `tests/test_batch2_hardening.py` | Previously, POSTing a 6 MiB unknown field to `/api/ingest` returned 422 and echoed the body. Regression tests now assert a 413 on `/api/ingest`, a streamed-body cap, and that 422 details omit raw `input` values. | Authenticated clients could previously make the app buffer and reflect oversized JSON requests; request/body memory amplification was possible. | Fixed with a configurable global 6 MiB request cap and recursive omission of `input` fields from validation details. | S |
+| AUD-03 (FIXED: `test_auth_ip_lockout_covers_rotating_usernames`, `test_auth_failure_entries_expire_and_map_stays_capped`) | MEDIUM | Authentication / resource limits | `app.py:67`, `134-192`; `tests/test_batch2_hardening.py` | Send failed Basic-auth requests to a protected route using many unique usernames from one source IP. The regression test now verifies the IP-only bucket locks out at 10 failures, stale entries expire, and the map remains capped. | An unauthenticated client could previously bypass the per-username 10-failure lockout by rotating names and grow process memory with retained keys. | Fixed with per-IP and per-(IP, username) 10-failure/60-second buckets, stale-entry pruning, and a 4,096-key cap. | M |
+| AUD-04 (FIXED: `test_manual_analysis_and_intel_share_limiter_and_retry_after`) | MEDIUM | Provider abuse / rate limits | `app.py:212-239`, `1021-1031`, `1105-1115`, `1193-1203`; `tests/test_batch2_hardening.py` | With valid credentials, call the alert analysis, incident analysis, and public-IP intelligence routes. The regression test verifies the shared per-client limit and `Retry-After` across routes. | Manual calls previously bypassed the automatic-triage limit and could trigger repeated paid LLM requests or threat-intelligence quota use. | Fixed with a configurable shared per-client 10/minute limiter. Existing GET/POST methods were preserved. | M |
+| AUD-05 (FIXED: `test_provider_response_size_or_truncation_uses_rule_fallback`, `test_response_read_cap_is_configurable_and_bounded`, `test_intel_rejects_oversized_response`) | MEDIUM | Outbound response handling | `http_response.py:1-37`; `ai_engine/providers.py:216,248`; `intelligence/intel.py:23`; `tests/test_batch2_hardening.py` | Mock provider and intel responses with an oversized `Content-Length` or a body shorter than its declaration. Tests verify provider failures use the rule-based fallback and intel results become unavailable. | A large or malformed upstream response could previously consume unbounded process memory. | Fixed with a shared configurable 1 MiB bounded reader that rejects oversized declarations and truncated reads. | M |
 | AUD-06 | MEDIUM | Persistence / retention | `database/store.py:26-107` (logs, batches, lines and live events); `database/store.py:168-173` (pending ML events); `app.py:485-520` (lifespan has no retention task) | Run continuous live ingestion or submit batches over time, then observe SQLite table sizes. No configured retention job deletes old logs, batches, evidence, or ingestion events. | Sustained use can exhaust the named Docker data volume and stop ingestion or the service. Query/UI result limits do not bound stored data. | Define a user-approved retention policy, implement transactional cleanup, and expose database-size/retention status. | M |
 | AUD-07 (FIXED: `test_oversized_line_is_quarantined_without_stopping_other_sources`, `test_live_offsets_migrate_discard_state_additively`) | MEDIUM | Tailer reliability | `live/tailer.py:140-166`; `live/service.py:80-93`; `tests/test_live_tailer.py::test_oversized_unterminated_line_is_not_silently_discarded` | Put a line exceeding `MAX_READ_BYTES` (256 KiB) without a newline in a configured file and start monitoring. `_read_batch` raises; `_run` records the error, persists `running=False`, and exits. | A single oversized or incomplete source line halts all monitoring for that worker until an operator restarts it. The existing test checks the exception and checkpoint, not the manager's stop/recovery behavior. | Quarantine/skip or incrementally consume oversized lines with a visible error; keep the worker alive for other files and define a recovery policy. | M |
 | AUD-08 (FIXED: `test_compose_forwards_ai_provider_and_model_defaults`) | MEDIUM | Container configuration | `docker-compose.yml:7-22`; `ai_engine/providers.py:13-15`, `229-232`, `258-262`; `README.md:149-156` | Set `SECVANTA_AI_PROVIDER=groq` and `GROQ_MODEL=...` in the Compose environment and inspect `docker compose config`; neither value is passed to the container. `select_provider()` therefore uses its Gemini default. | The documented Groq provider/model choice does not work through Compose even though `GROQ_API_KEY` is passed. | Pass `SECVANTA_AI_PROVIDER` and `GROQ_MODEL` through Compose with documented defaults. | S |
-| AUD-09 | LOW — SUSPECTED | CSRF / origin validation | `app.py:536-550` | Send a state-changing request to `http://host:port` with `Origin: https://host:port` and valid auth. The local probe received HTTP 200 for `/api/live/config`; the setting was immediately restored. | Scheme is part of an origin, but the fallback comparison uses only `urlparse(origin).netloc == Host`. A deployment serving the same authority over both schemes or through a scheme-changing proxy may accept a cross-origin mutation. No browser-based exploit was established. | Compare normalized scheme, host, and effective port against the request's trusted external origin; configure forwarded-host/proto handling explicitly. | S |
+| AUD-09 (FIXED: `test_origin_check_matches_scheme_host_and_effective_port`, `test_forwarded_proto_requires_trusted_proxy_setting`) | LOW | CSRF / origin validation | `app.py:594-657`; `tests/test_batch2_hardening.py` | Send a state-changing request with a same-host but different-scheme or different-port `Origin`; tests verify rejection. A matching effective origin succeeds. `X-Forwarded-Proto` changes the comparison only when `SECVANTA_TRUSTED_PROXY=true`. | The prior fallback compared only the origin authority to `Host`, omitting scheme/effective-port checks. | Fixed with normalized scheme/host/effective-port comparison and opt-in trusted forwarded-proto handling, documented in README. | S |
 | AUD-10 (FIXED: `backs off after poll errors and resets the delay after success`) | LOW | Live UI polling | `frontend/src/LiveMonitoring.jsx:127-163` | Make one or more live requests fail continuously and observe the next poll. The `finally` block always schedules another poll after 2,000 ms. | The shared loop does not pile up requests, but an outage continues to generate a fixed rate of requests instead of backing off. | Apply bounded exponential backoff with reset after a successful poll. | S |
 | AUD-11 (FIXED: `test_smoke_simulator_uses_a_distinct_source_ip_per_run`; three consecutive `tools/live_smoke.py` runs passed) | LOW | Smoke-test repeatability | `tools/live_smoke.py:87-156`; `tools/simulate_logs.py:32-44` | Run `tools/live_smoke.py` three times against the same persistent database. Run 1 passed; runs 2 and 3 timed out waiting for a new `brute_force` feed item. Each run has a unique filename, but the simulator reuses `192.0.2.100`; existing alert deduplication/cooldown and the feed cursor can leave no new alert ID to observe. | Repeated smoke-test failures are false negatives for this scenario, not evidence that the first successful live pipeline stopped working. | Isolate each smoke run's database/session or use a unique source indicator and assert against both new and existing correlated alerts. | S |
 | AUD-12 | LOW | Reproducibility / dependencies | `requirements.txt:1-5`; `requirements-ml.txt:1-2`; `frontend/package.json:10-17`; `Dockerfile:1-8` | Rebuild after upstream releases. Python requirements use open-ended `>=`, Docker base images use floating `node:22-slim`/`python:3.12-slim` tags, and frontend runtime packages are declared `latest` (the committed lockfile makes the current `npm ci` resolution repeatable). | Builds can resolve different Python packages or base-image contents over time; the lockfile does not pin the Python or image layers. No known vulnerability was found in the audited dependency sets. | Pin Python dependencies and base-image digests; use bounded package versions and keep lockfiles updated through review. | M |
 | AUD-13 | LOW | Repository authorship hygiene | Git metadata: 9 reachable commits contain `Co-authored-by: Copilot` trailers (`f4f150b`, `09756cc`, `5dece00`, `9883157`, `4d54c93`, `edaf7ae`, `c32e7b0`, `cc3d59e`, `6ea6b21`). `git log --all` also reports two author-name variants, 38 commits as `BHONANDH KANDRU` and 2 as `BHONANDH SAI`. | Inspect `git log --all --format='%h %s' --grep='Co-authored-by: Copilot'` and author-name aggregation. | Historical trailers conflict with the repository's Phase 2 instruction not to add them. This is existing history; no commit was made during this audit. | Preserve history; use one configured author identity and omit such trailers in future commits. | S |
-| AUD-14 | LOW — SUSPECTED | Log forging | `app.py:276-285` accepts a path string without rejecting line breaks; `live/tailer.py:17-34` rejects NUL/backslash/traversal but not CR/LF; `live/tailer.py:164-166` includes the display path in an exception; `live/service.py:88-90` logs the exception. | Configure a newline-containing relative filename, place an oversized unterminated file at that path in the live directory, and start monitoring. The raised error includes the path; `logger.exception` can emit its line break into service logs. This exact log-output reproduction was not run. | A user able to configure watched paths and influence files in the live directory may forge apparent log records in application stdout. | Reject CR/LF and other control characters in configured paths; escape path values in log/error output. | S |
+| AUD-14 (FIXED: `test_live_paths_reject_control_characters`, `test_live_directory_rejects_control_characters`, `test_tailer_error_escapes_control_characters_in_display_path`) | LOW | Log forging | `live/tailer.py:19-43`, `155-170`, `215-236`; `tests/test_batch2_hardening.py` | Configure a watched file or live directory containing CR, LF, tab, or DEL; tests verify validation fails. A direct oversized-line error test verifies the displayed path uses escaped representation. | A user able to configure watched paths and influence files in the live directory could previously forge apparent log records in application stdout. | Fixed by rejecting Unicode control characters in the live root and file paths, and escaping display-path values in errors. | S |
 | AUD-15 (FIXED: `test_large_pagination_cursors_return_422`) | LOW | Query validation / error handling | `app.py:596-600` (offset has only `ge=0`); `app.py:638-644` (feed cursor has only `ge=0`); `database/store.py:880`, `1115` | As an authenticated caller, request `/api/analysis?offset=9223372036854775808` or `/api/live/feed?since=9223372036854775808`. Direct calls to the corresponding store methods reproduced `OverflowError: Python int too large to convert to SQLite INTEGER`. | An authenticated client can provoke a 500 on paging endpoints with an integer outside SQLite's signed 64-bit range. No stack trace was returned by the API error handler, but the request is not rejected as a validation error. | Add an upper bound no greater than SQLite's signed 64-bit integer maximum for cursor/offset parameters. | S |
 
 ## Tool results
@@ -95,8 +75,8 @@ Bandit's full-tree output should not be read as 1,112 exploitable defects. The
 test asserts account for most findings. In production paths the notable classes
 were reviewed against the implementation; no SQL injection, unsafe shell
 execution, or attacker-controlled URL was confirmed by those flags. The
-provider/intel `urlopen` calls do still lack response-size caps (AUD-05), which
-is a separate source-reviewed issue.
+provider/intel `urlopen` responses now use the shared bounded reader in
+`http_response.py` (AUD-05 is fixed).
 
 ## Route authentication inventory
 
@@ -157,31 +137,32 @@ Auth uses HTTP Basic, not cookies or server sessions. Therefore `HttpOnly`,
 `Secure`, and `SameSite` cookie flags and session rotation/invalidation do not
 apply. The frontend sign-out clears its in-memory credential state; the server
 does not revoke the password or an already-known credential. Password checks
-use `secrets.compare_digest`; ten failures per `(client IP, username)` trigger
-a 60-second lockout. An unset or too-short password produces 503, except exact
-`admin` in explicit development mode. No production default password was
-found. See AUD-03 for lockout-state growth.
+use `secrets.compare_digest`; ten failures per `(client IP, username)` or per
+client IP trigger a 60-second lockout. Stale entries are pruned and the
+lockout map is capped at 4,096 keys (AUD-03 fixed). An unset or too-short
+password produces 503, except exact `admin` in explicit development mode. No
+production default password was found.
 
 ## Security review
 
 ### Input, paths, output, and request boundaries
 
-- Upload/paste handling on `/api/analysis`, `/api/ingest/ssh`, and
-  `/api/ingest/apache` applies a 5 MiB limit (with 64 KiB multipart/request
-  overhead in the streaming middleware). Filenames are reduced to a basename
-  and rejected on invalid upload conditions (`app.py:62-95`, `186-217`).
+- A global streamed request-body cap defaults to 6 MiB and covers every route;
+  individual upload/paste handlers retain their stricter 5 MiB content limit.
+  Filenames are reduced to a basename and rejected on invalid upload conditions
+  (`app.py:71-131`, `205-234`).
 - `LogIngest.raw_log` is limited to 20,000 characters, and most query
   parameters use `Literal`, `Query` bounds, or explicit allowlists. Feed and
   history reads are capped; `minutes` accepts only 5/15/60 for entities and
   60 for series. Cursor/offset integers lack an upper bound and can overflow
-  SQLite at 2^63 (AUD-15). The missing whole-body cap and validation echo on
-  generic JSON routes is AUD-02.
+  SQLite at 2^63 (AUD-15). The global body cap and 422 `input` redaction are
+  covered by the AUD-02 regression tests.
 - The live path check rejects absolute paths, `..`, empty components,
   backslashes and NULs, resolves the root, checks common-path containment,
-  rejects symlinks, and opens relative to directory file descriptors with
-  `O_NOFOLLOW` (`live/tailer.py:17-69`). Tests cover traversal, symlink escape
-  and swap (`tests/test_live_tailer.py`). No path escape was reproduced.
-  Configured paths do not reject CR/LF; see suspected AUD-14.
+  rejects symlinks and control characters, and opens relative to directory
+  file descriptors with `O_NOFOLLOW` (`live/tailer.py:19-79`). Tests cover
+  traversal, symlink escape/swap, and control characters. No path escape or log
+  forging was reproduced.
 - No `dangerouslySetInnerHTML` use was found. React renders the HTML-looking
   username as text; `LiveFeed.test.jsx` explicitly tests
   `<img src=x onerror=alert(1)>`.
@@ -192,9 +173,8 @@ found. See AUD-03 for lockout-state growth.
   or active PDF injection was reproduced.
 - Log fields are preserved as evidence, not interpolated into shell commands.
   Reviewed exception paths record exception type/context or expose a bounded
-  status error; no stack trace is returned by the API error handlers. The
-  live-file path exception described in AUD-14 is an exception to the
-  no-untrusted-newline assumption.
+  status error; path values in tailer errors use escaped representations. No
+  stack trace is returned by the API error handlers.
 - Reviewed detection and parser regexes use fixed expressions and bounded
   spans where variable-length matching is used; no catastrophic-backtracking
   pattern was confirmed. No dedicated adversarial ReDoS fuzzing was run.
@@ -202,9 +182,10 @@ found. See AUD-03 for lockout-state growth.
   fragments flagged by Bandit are internal/allowlisted identifiers, not
   request-derived SQL values; no injectable route parameter was confirmed.
 - State-changing API responses set CSP, `X-Content-Type-Options`,
-  `X-Frame-Options`, and `Referrer-Policy` in `app.py:536-550`. CORS middleware
-  is not configured; origin validation is implemented there. Its scheme
-  comparison limitation is AUD-09.
+  `X-Frame-Options`, and `Referrer-Policy` in `app.py:631-657`. CORS
+  middleware is not configured; mutation origin validation compares scheme,
+  host, and effective port. Trusted proxy proto handling is opt-in via
+  `SECVANTA_TRUSTED_PROXY` (AUD-09 fixed).
 
 ### SSRF, secrets, and external services
 
@@ -213,8 +194,9 @@ found. See AUD-03 for lockout-state growth.
   sent in headers, not query strings. Provider errors log provider and
   exception type; no key was found returned by an API or included in frontend
   source/bundle.
-- The application has no explicit response-size cap on these provider calls
-  (AUD-05). The timeout is a socket timeout, not a total-request deadline.
+- Provider/intel response reads are capped at 1 MiB by default and reject
+  oversized `Content-Length` or truncation (`http_response.py`). The timeout
+  remains a socket timeout, not a total-request deadline.
 - `.env` is ignored by Git (`.gitignore:10`) and Docker (`.dockerignore:11`).
   A local `.env` exists but was not read. A search of reachable Git history
   patches for common Gemini/Groq/AWS/private-key formats found no matching
@@ -222,7 +204,8 @@ found. See AUD-03 for lockout-state growth.
   existed.
 - Threat-intel requests avoid private/reserved IPs locally; tests cover that
   behavior (`tests/test_platform_baseline.py::test_intelligence_does_not_send_private_or_reserved_ips_to_providers`).
-  The endpoint is not rate-limited separately; see AUD-04.
+  Public-IP intel lookups share a per-client 10/minute manual limiter with
+  alert and incident analysis (AUD-04 fixed).
 
 ### LLM safety
 
@@ -243,8 +226,9 @@ found. See AUD-03 for lockout-state growth.
   queue/cache caps of 1,000, and an 8-second socket timeout; it runs outside
   the ingestion lock. Tests include
   `tests/test_auto_triage.py::test_provider_does_not_hold_ingestion_lock_or_block_live_ingestion`
-  and debounce/rate/cache/fallback cases. Manual calls do not share that
-  limiter (AUD-04).
+  and debounce/rate/cache/fallback cases. Manual alert/incident analysis and
+  public-IP intel lookups use a separate shared 10/minute client limiter
+  (AUD-04 fixed).
 - Without a configured key or on provider failure, the deterministic response
   is labelled “Rule-based fallback”. The opt-in `tools/try_provider.py` exists;
   it was not run because no live provider call was needed for this audit.
@@ -340,7 +324,7 @@ behavior is not independently asserted.
 | Tail SSH/Apache/auto files beneath configured root; reject traversal/symlinks | DONE | `live/tailer.py:17-69`; `tests/test_live_tailer.py::test_rejects_traversal`, `::test_rejects_symlink_escape_and_symlink_swap` |
 | Persist offset/inode, buffer partial lines, bounded batch, one rolling analysis with provenance | DONE | `live/tailer.py:140-190`; `database/store.py:67-107`; `tests/test_live_tailer.py::test_resume_and_partial_lines` |
 | Seeded current-time scenarios; normal alert-free; staged rotation demo | DONE | `tools/simulate_logs.py`; `tests/test_live_simulator.py::test_seeded_generation_is_deterministic_for_fixed_time`, `::test_rotation_demo_stages_ingest_markers_and_detect_gap` |
-| Auth and origin checks for live configuration/start/stop/status/feed | PARTIAL | `app.py:522-550`; `tests/test_live_api.py::test_all_live_routes_require_auth`; same-authority scheme mismatch in AUD-09 |
+| Auth and origin checks for live configuration/start/stop/status/feed | DONE | `app.py:594-657`; `tests/test_live_api.py::test_all_live_routes_require_auth`; `tests/test_batch2_hardening.py::test_origin_check_matches_scheme_host_and_effective_port` |
 | Persist mode, live status/feed/events/counters and evidence provenance | DONE | `database/store.py:67-107`; `tests/test_live_api.py::test_config_lifecycle_status_and_live_only_feed` |
 | Docker volumes, setup and reliability docs | DONE | `docker-compose.yml`; README setup and Reliability and rotation sections |
 | Suites/build; SSH brute-force creates alert/incident; manual analysis usable during live ingestion | DONE | Backend/frontend suites and build pass; `tools/live_smoke.py` passed once; concurrency test in `tests/test_auto_triage.py` |
@@ -367,7 +351,7 @@ behavior is not independently asserted.
 | B: warn on multiple workers | DONE | `app.py:511-518`; Docker command uses one worker |
 | C: unified Gemini/Groq provider; legacy per-alert endpoint remains and persists | DONE | `ai_engine/providers.py`, `ai_engine/analyst.py`, `app.py:915-923`; `tests/test_prompt_injection.py::test_legacy_endpoint_preserves_risk_and_confirmed_mitre` |
 | C2: untrusted-data framing, control stripping, nonce delimiter, injection-line withholding, schema validation, safe output, no AI risk/confirmed MITRE control | DONE | `ai_engine/providers.py:31-190`; `tests/test_prompt_injection.py::test_provider_withholding_nonce_output_and_risk_invariance` |
-| C: automatic queue, debounce, six/minute cap, cache, timeout, non-blocking ingestion | DONE | `ai_engine/triage.py:14-17`; `tests/test_auto_triage.py`; manual endpoints bypass this limiter (AUD-04) |
+| C: automatic queue, debounce, six/minute cap, cache, timeout, non-blocking ingestion | DONE | `ai_engine/triage.py:14-17`; `tests/test_auto_triage.py`; manual routes have a separate shared client limiter (`tests/test_batch2_hardening.py::test_manual_analysis_and_intel_share_limiter_and_retry_after`) |
 | C: no-key/provider-failure deterministic fallback labeled “Rule-based fallback” | DONE | `ai_engine/providers.py:12-29`, `264-280`; `tests/test_auto_triage.py::test_timeout_fallback_label_and_recovery` |
 | C: provider mocked, injection/rate/cache/debounce tests and opt-in real-provider script | DONE | `tests/test_auto_triage.py`, `tests/test_prompt_injection.py`; `tools/try_provider.py` exists (not run) |
 | D: authenticated ML/AI status, anomalies, config switch and demo-only seed endpoint | DONE | `app.py:673-703`; `tests/test_live_phase2_api.py::test_phase2_endpoints_require_auth`, `::test_ml_status_and_demo_seed_gating_persist` |
@@ -422,7 +406,7 @@ behavior is not independently asserted.
 | Injection-line handling | Matching evidence is replaced by a withheld marker before provider submission; output is validated/sanitized. | `ai_engine/providers.py:120-190`; `tests/test_prompt_injection.py::test_provider_withholding_nonce_output_and_risk_invariance` |
 | `evaluate_demo.py` output, repeated 3 times | `normal N/N, false ML 0`; `ssh_bruteforce Y/N, 0s`; `web_scan Y/Y, 0s`; `sqli_probe Y/N, 0s`; `password_spray Y/N, 0s`; `prompt_injection Y/Y, 0s`; `low_and_slow N/Y, 61s`; `rotation_demo Y/N, 0s`. | Three identical tool runs; `tools/evaluate_demo.py:136-167` |
 | README AI description | Matches the code on rules/deterministic risk, ML feature explanations and fallback, optional LLM triage, confirmed-vs-suggested MITRE separation, synthetic evaluation, warm-up, and no accuracy claims. | `README.md:527-544`; `incidents/service.py`; `ai_engine/anomaly.py`; `ai_engine/providers.py` |
-| README's upload limit statement | Correct for the limited analysis/SSH/Apache upload paths; not a whole-application JSON request limit. | `README.md:622`; AUD-02 |
+| README's upload limit statement | Uploaded log/paste payloads remain capped at 5 MiB, and all request bodies have a global 6 MiB cap. | `README.md:640`; AUD-02 |
 
 ## Repository hygiene and unresolved checks
 

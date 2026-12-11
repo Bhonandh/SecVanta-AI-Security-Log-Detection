@@ -9,6 +9,7 @@ import urllib.parse
 import urllib.request
 
 from database.store import get_cached_intel, save_cached_intel, save_intel
+from http_response import read_limited_response
 
 VT_KEY = os.getenv("VIRUSTOTAL_API_KEY", "")
 ABUSE_KEY = os.getenv("ABUSEIPDB_API_KEY", "")
@@ -19,7 +20,8 @@ def _get_json(url, headers):
     request = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
-            return json.loads(response.read()), {"status": "ok", "http_status": getattr(response, "status", 200)}
+            data = json.loads(read_limited_response(response))
+            return data, {"status": "ok", "http_status": getattr(response, "status", 200)}
     except urllib.error.HTTPError as exc:
         return None, {
             "status": "rate_limited" if exc.code == 429 else "http_error",

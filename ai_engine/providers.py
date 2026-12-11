@@ -9,6 +9,7 @@ import urllib.error
 import urllib.request
 
 from detections.prompt_injection import WITHHELD, matches_event, matches_text, strip_controls
+from http_response import read_limited_response
 
 MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
 API_KEY = os.getenv("GEMINI_API_KEY", "")
@@ -212,7 +213,7 @@ class GeminiProvider:
             "Content-Type": "application/json", "x-goog-api-key": self.api_key,
         })
         with urllib.request.urlopen(request, timeout=self.timeout) as response:
-            data = json.loads(response.read())
+            data = json.loads(read_limited_response(response))
         text = data["candidates"][0]["content"]["parts"][0]["text"]
         result = _validate(json.loads(text), incident)
         result["provider"] = "gemini"
@@ -244,7 +245,7 @@ class GroqProvider:
             headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}"},
         )
         with urllib.request.urlopen(request, timeout=self.timeout) as response:
-            data = json.loads(response.read())
+            data = json.loads(read_limited_response(response))
         result = _validate(json.loads(data["choices"][0]["message"]["content"]), incident)
         result["provider"] = "groq"
         result["label"] = "Groq"

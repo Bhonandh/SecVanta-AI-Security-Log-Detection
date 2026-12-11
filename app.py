@@ -1,5 +1,6 @@
 """SecVanta FastAPI application."""
 import csv
+import ipaddress
 import io
 import json
 import logging
@@ -13,7 +14,7 @@ from datetime import datetime, timezone
 from typing import Literal
 from contextlib import asynccontextmanager
 from functools import partial
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 from xml.sax.saxutils import escape
 
 from dotenv import load_dotenv
@@ -49,34 +50,50 @@ from live.service import LiveManager
 from live.anomaly import drain as drain_live_anomalies, rule_windows, status as ml_status, seed_baseline
 
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
-MAX_UPLOAD_REQUEST_BYTES = MAX_UPLOAD_BYTES + 64 * 1024
+DEFAULT_MAX_REQUEST_BODY_BYTES = 6 * 1024 * 1024
 MAX_SQLITE_INTEGER = 2**63 - 1
 security = HTTPBasic(auto_error=False)
 _rate_hits = {}
 _rate_lock = threading.Lock()
+_manual_rate_hits = {}
+_MANUAL_ANALYSIS_RATE_LIMIT = int(get_env("MANUAL_ANALYSIS_RATE_LIMIT", "10"))
+_MANUAL_ANALYSIS_RATE_WINDOW = int(get_env("MANUAL_ANALYSIS_RATE_WINDOW", "60"))
+_MANUAL_ANALYSIS_MAX_CLIENTS = 4096
+if _MANUAL_ANALYSIS_RATE_LIMIT < 1 or _MANUAL_ANALYSIS_RATE_WINDOW < 1:
+    raise ValueError("Manual analysis rate limit and window must be positive integers")
 _ingest_lock = threading.RLock()
 _auth_failures = {}
 _AUTH_LOCKOUT_SECONDS = 60
+_AUTH_FAILURE_MAX_KEYS = 4096
 logger = logging.getLogger(__name__)
 
 
-class UploadBodyLimitMiddleware:
-    """Bound streamed upload request bodies even when Content-Length is absent."""
+class RequestBodyLimitMiddleware:
+    """Bound all streamed HTTP request bodies, including bodies without a length."""
 
-    def __init__(self, app):
+    def __init__(self, app, max_bytes=None):
         self.app = app
+        if max_bytes is None:
+            raw_limit = get_env("MAX_REQUEST_BODY_BYTES", str(DEFAULT_MAX_REQUEST_BODY_BYTES))
+            try:
+                max_bytes = int(raw_limit)
+            except ValueError as exc:
+                raise ValueError("SECVANTA_MAX_REQUEST_BODY_BYTES must be an integer") from exc
+        if max_bytes < 1:
+            raise ValueError("SECVANTA_MAX_REQUEST_BODY_BYTES must be positive")
+        self.max_bytes = max_bytes
 
     async def __call__(self, scope, receive, send):
-        if (scope.get("type") != "http" or scope.get("method") != "POST"
-                or scope.get("path") not in {"/api/ingest/ssh", "/api/ingest/apache", "/api/analysis"}):
+        if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
 
         headers = dict(scope.get("headers", []))
         content_length = headers.get(b"content-length")
-        if content_length and content_length.isdigit() and int(content_length) > MAX_UPLOAD_REQUEST_BYTES:
-            await self._reject(send)
-            return
+        if content_length and content_length.isdigit():
+            if int(content_length) > self.max_bytes:
+                await self._reject(send)
+                return
 
         chunks, total = [], 0
         while True:
@@ -87,7 +104,7 @@ class UploadBodyLimitMiddleware:
                 continue
             chunk = message.get("body", b"")
             total += len(chunk)
-            if total > MAX_UPLOAD_REQUEST_BYTES:
+            if total > self.max_bytes:
                 await self._reject(send)
                 return
             chunks.append(chunk)
@@ -100,7 +117,7 @@ class UploadBodyLimitMiddleware:
         async def replay():
             nonlocal delivered
             if delivered:
-                return {"type": "http.disconnect"}
+                return await receive()
             delivered = True
             return {"type": "http.request", "body": body, "more_body": False}
 
@@ -108,27 +125,45 @@ class UploadBodyLimitMiddleware:
 
     @staticmethod
     async def _reject(send):
-        body = b'{"error":"Request exceeds upload size limit"}'
+        body = b'{"error":"Request body exceeds size limit"}'
         await send({"type": "http.response.start", "status": 413,
                     "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]})
         await send({"type": "http.response.body", "body": body})
 
 
+def _prune_auth_failures(now):
+    for key, (failures, blocked_until) in list(_auth_failures.items()):
+        recent = [stamp for stamp in failures if now - stamp < settings.rate_window]
+        if (blocked_until and blocked_until <= now) or not recent:
+            _auth_failures.pop(key, None)
+        else:
+            _auth_failures[key] = (recent, blocked_until)
+    if len(_auth_failures) > _AUTH_FAILURE_MAX_KEYS:
+        oldest = sorted(
+            _auth_failures,
+            key=lambda key: max(
+                _auth_failures[key][1],
+                max(_auth_failures[key][0], default=0),
+            ),
+        )
+        for key in oldest[:len(_auth_failures) - _AUTH_FAILURE_MAX_KEYS]:
+            _auth_failures.pop(key, None)
+
+
 def _auth_rate_limited(key):
     now = time.time()
     with _rate_lock:
+        _prune_auth_failures(now)
         failures, blocked_until = _auth_failures.get(key, ([], 0))
         if blocked_until > now:
             return True
-        if blocked_until:
-            failures = []
         failures = [stamp for stamp in failures if now - stamp < settings.rate_window]
         failures.append(now)
-        if len(failures) >= 10:
-            _auth_failures[key] = (failures, now + _AUTH_LOCKOUT_SECONDS)
-            return True
-        _auth_failures[key] = (failures, 0)
-        return False
+        _auth_failures[key] = (
+            failures, now + _AUTH_LOCKOUT_SECONDS if len(failures) >= 10 else 0,
+        )
+        _prune_auth_failures(now)
+        return len(failures) >= 10
 
 
 def require_auth(request: Request, credentials: HTTPBasicCredentials | None = Depends(security)):
@@ -142,19 +177,23 @@ def require_auth(request: Request, credentials: HTTPBasicCredentials | None = De
         )
     ip = request.client.host if request.client else "unknown"
     username = credentials.username if credentials else ""
-    key = (ip, username)
+    username_key = ("user", ip, username)
+    ip_key = ("ip", ip)
     with _rate_lock:
-        _, blocked_until = _auth_failures.get(key, ([], 0))
-        if blocked_until > time.time():
+        now = time.time()
+        _prune_auth_failures(now)
+        if any(_auth_failures.get(key, ([], 0))[1] > now for key in (username_key, ip_key)):
             raise HTTPException(status_code=429, detail="Too many authentication failures")
     if (credentials is None
             or not secrets.compare_digest(credentials.username, settings.auth_username)
             or not secrets.compare_digest(credentials.password, settings.auth_password)):
-        if _auth_rate_limited(key):
+        username_limited = _auth_rate_limited(username_key)
+        ip_limited = _auth_rate_limited(ip_key)
+        if username_limited or ip_limited:
             raise HTTPException(status_code=429, detail="Too many authentication failures")
         raise HTTPException(status_code=401, detail="Invalid credentials", headers={"WWW-Authenticate": "Basic"})
     with _rate_lock:
-        _auth_failures.pop(key, None)
+        _auth_failures.pop(username_key, None)
     return credentials.username
 
 
@@ -168,6 +207,35 @@ def _check_rate(client_ip):
         hits.append(now)
         _rate_hits[client_ip] = hits
         return True
+
+
+def _check_manual_analysis_rate(client_ip):
+    now = time.time()
+    with _rate_lock:
+        for key, hits in list(_manual_rate_hits.items()):
+            fresh_hits = [stamp for stamp in hits if now - stamp < _MANUAL_ANALYSIS_RATE_WINDOW]
+            if fresh_hits:
+                _manual_rate_hits[key] = fresh_hits
+            else:
+                _manual_rate_hits.pop(key, None)
+
+        hits = _manual_rate_hits.get(client_ip, [])
+        if len(hits) >= _MANUAL_ANALYSIS_RATE_LIMIT:
+            wait = max(1, int(_MANUAL_ANALYSIS_RATE_WINDOW - (now - hits[0]) + 0.999))
+            raise HTTPException(
+                status_code=429,
+                detail="Manual analysis rate limit exceeded",
+                headers={"Retry-After": str(wait)},
+            )
+        if client_ip not in _manual_rate_hits and len(_manual_rate_hits) >= _MANUAL_ANALYSIS_MAX_CLIENTS:
+            oldest_client = min(
+                _manual_rate_hits,
+                key=lambda key: _manual_rate_hits[key][-1],
+            )
+            _manual_rate_hits.pop(oldest_client, None)
+            hits = []
+        hits.append(now)
+        _manual_rate_hits[client_ip] = hits
 
 
 def _enrich_incidents(incidents):
@@ -519,8 +587,24 @@ def _warn_multiple_workers():
 
 
 app = FastAPI(title="SecVanta", version="3.0.0", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
-app.add_middleware(UploadBodyLimitMiddleware)
+app.add_middleware(RequestBodyLimitMiddleware)
 api = APIRouter(prefix="/api", dependencies=[Depends(require_auth)])
+
+
+def _origin_tuple(value, scheme=None, host_only=False):
+    try:
+        parsed = urlsplit(f"//{value}" if host_only else value)
+        effective_scheme = (scheme or parsed.scheme).lower()
+        if (effective_scheme not in {"http", "https"} or not parsed.hostname
+                or parsed.username is not None or parsed.password is not None
+                or parsed.path not in {"", "/"} or parsed.query or parsed.fragment):
+            return None
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if effective_scheme == "https" else 80
+    return effective_scheme, parsed.hostname.lower(), port
 
 
 @app.exception_handler(StarletteHTTPException)
@@ -531,7 +615,16 @@ async def http_error_handler(_request, exc):
 
 @app.exception_handler(RequestValidationError)
 async def validation_error_handler(_request, exc):
-    return JSONResponse(status_code=422, content=jsonable_encoder({"error": "validation_error", "details": exc.errors()}))
+    def omit_inputs(value):
+        if isinstance(value, dict):
+            return {key: omit_inputs(item) for key, item in value.items() if key != "input"}
+        if isinstance(value, list):
+            return [omit_inputs(item) for item in value]
+        return value
+
+    return JSONResponse(status_code=422, content=jsonable_encoder({
+        "error": "validation_error", "details": omit_inputs(exc.errors()),
+    }))
 
 
 @app.middleware("http")
@@ -539,13 +632,24 @@ async def security_headers_and_origin_check(request: Request, call_next):
     if request.method in {"POST", "PUT", "PATCH", "DELETE"} and request.url.path.startswith("/api/"):
         origin = request.headers.get("origin")
         allowed_origins = {
-            value.strip().rstrip("/")
+            parsed
             for value in get_env("ALLOWED_ORIGINS").split(",")
-            if value.strip()
+            if value.strip() and (parsed := _origin_tuple(value.strip())) is not None
         }
-        if (origin and origin.rstrip("/") not in allowed_origins
-                and urlparse(origin).netloc != request.headers.get("host", "")):
-            return JSONResponse(status_code=403, content={"error": "Cross-origin request rejected"})
+        if origin:
+            trusted_proxy = get_env("TRUSTED_PROXY").strip().lower() in {"1", "true", "yes", "on"}
+            scheme = request.url.scheme
+            forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower()
+            if trusted_proxy and forwarded_proto in {"http", "https"}:
+                scheme = forwarded_proto
+            request_origin = _origin_tuple(origin)
+            host_origin = _origin_tuple(
+                request.headers.get("host", ""), scheme=scheme, host_only=True,
+            )
+            if request_origin is None or (
+                request_origin not in allowed_origins and request_origin != host_origin
+            ):
+                return JSONResponse(status_code=403, content={"error": "Cross-origin request rejected"})
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "same-origin"
@@ -914,10 +1018,11 @@ def bulk_resolve(body: BulkResolve):
 
 
 @api.get("/alerts/{alert_id}/analyze")
-def alert_analysis(alert_id: int):
+def alert_analysis(alert_id: int, request: Request):
     alert = store.get_alert(alert_id)
     if not alert:
         raise HTTPException(status_code=404, detail="Not found")
+    _check_manual_analysis_rate(request.client.host if request.client else "unknown")
     result = analyze_alert(alert)
     saved = store.save_analysis(alert.get("incident_id"), result, provider=result["provider"], alert_id=alert_id)
     return {**result, "saved": True, "analysis_id": saved["id"]}
@@ -997,7 +1102,13 @@ def intel_all():
 
 
 @api.get("/intel/{ip}")
-def intel_lookup(ip: str):
+def intel_lookup(ip: str, request: Request):
+    try:
+        address = ipaddress.ip_address(ip)
+    except ValueError:
+        address = None
+    if address is not None and address.is_global:
+        _check_manual_analysis_rate(request.client.host if request.client else "unknown")
     return check_ip(ip)
 
 
@@ -1079,10 +1190,11 @@ def incident_note(incident_id: str, body: IncidentNote, user: str = Depends(requ
 
 
 @api.post("/incidents/{incident_id}/analyze")
-def incident_analyze(incident_id: str):
+def incident_analyze(incident_id: str, request: Request):
     incident = store.get_incident(incident_id)
     if not incident:
         raise HTTPException(status_code=404, detail="Incident not found")
+    _check_manual_analysis_rate(request.client.host if request.client else "unknown")
     result = analyze_incident(incident)
     store.save_analysis(incident_id, result, provider=result.get("provider", "fallback"))
     return result

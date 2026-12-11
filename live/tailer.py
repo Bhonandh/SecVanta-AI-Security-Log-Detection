@@ -4,6 +4,7 @@ import hashlib
 import os
 import stat
 import threading
+import unicodedata
 
 from collectors.mixed import parse_mixed_log_text
 from config import get_env
@@ -15,9 +16,18 @@ MAX_FILES = 32
 HEAD_BYTES = 256
 
 
+def _contains_control(value):
+    return isinstance(value, str) and any(unicodedata.category(char) == "Cc" for char in value)
+
+
 def validate_path(root, filename):
     if not isinstance(filename, str) or not filename or os.path.isabs(filename):
         raise ValueError("Log file must be a relative path")
+    root = os.fspath(root)
+    if not isinstance(root, str) or _contains_control(root):
+        raise ValueError("Control characters are not allowed in the live directory path")
+    if _contains_control(filename):
+        raise ValueError("Control characters are not allowed in log file paths")
     parts = filename.split("/")
     if any(part in ("", ".", "..") or "\\" in part or "\x00" in part for part in parts):
         raise ValueError("Invalid log file path")
@@ -76,6 +86,9 @@ class LogTailer:
         root = root if root is not None else get_env("LIVE_LOG_DIR")
         if not root:
             raise ValueError("SECVANTA_LIVE_LOG_DIR is not configured")
+        root = os.fspath(root)
+        if not isinstance(root, str) or _contains_control(root):
+            raise ValueError("Control characters are not allowed in the live directory path")
         self.root = os.path.realpath(root)
         if not os.path.isdir(self.root):
             raise ValueError("Live log directory does not exist")
@@ -145,7 +158,7 @@ class LogTailer:
 
         new_offset = offset + byte_count
         head_size = min(new_offset, HEAD_BYTES)
-        error = f"Unterminated oversized log line quarantined: {display_path}" if started else None
+        error = f"Unterminated oversized log line quarantined: {display_path!r}" if started else None
         with _ingest_lock, store.atomic():
             store.set_live_offset(
                 item["key"], info.st_ino, info.st_dev, new_offset, file_line,
@@ -199,7 +212,7 @@ class LogTailer:
         if not lines:
             if len(data) - position > MAX_READ_BYTES:
                 if not self.quarantine_oversized:
-                    raise ValueError(f"Unterminated log line exceeds {MAX_READ_BYTES} bytes: {display_path}")
+                    raise ValueError(f"Unterminated log line exceeds {MAX_READ_BYTES} bytes: {display_path!r}")
                 return self._advance_quarantined_line(
                     item, stream, info, offset + position, file_line, len(data) - position,
                     display_path, started=True,
@@ -220,7 +233,7 @@ class LogTailer:
         parsed = parse_mixed_log_text(text) if item["source"] == "auto" else _parse_single_source(text, item["source"])
         events, errors, ignored, lines_read, line_results, counts = parsed
         if lines_read != len(lines):
-            raise ValueError(f"Unsupported line separator in {display_path}")
+            raise ValueError(f"Unsupported line separator in {display_path!r}")
         new_offset = offset + position
         head_size = min(new_offset, HEAD_BYTES)
         checkpoint = {
