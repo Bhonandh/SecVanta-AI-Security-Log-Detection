@@ -66,6 +66,17 @@ def test_simulator_rejects_escape(isolated_store, tmp_path):
     assert not (tmp_path.parent / "outside.log").exists()
 
 
+def test_simulator_uses_legacy_live_directory_when_current_name_is_unset(tmp_path):
+    env = {**os.environ, "SENTINEL_LIVE_LOG_DIR": str(tmp_path)}
+    env.pop("SECVANTA_LIVE_LOG_DIR", None)
+    subprocess.run(
+        [sys.executable, str(SCRIPT), "--file", "legacy.log", "--scenario", "normal",
+         "--count", "1", "--seed", "42"],
+        env=env, check=True, capture_output=True, text=True, timeout=20,
+    )
+    assert (tmp_path / "legacy.log").is_file()
+
+
 def test_rotation_demo_stages_ingest_markers_and_detect_gap(isolated_store, tmp_path):
     env = {**os.environ, "SECVANTA_LIVE_LOG_DIR": str(tmp_path)}
     monitor = LogTailer([{"path": "auth.log", "source": "auto"}], root=str(tmp_path))

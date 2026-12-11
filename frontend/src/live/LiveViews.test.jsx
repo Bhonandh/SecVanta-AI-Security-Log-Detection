@@ -68,6 +68,19 @@ it('shows per-file ingestion health and source events', () => {
   expect(screen.getByText('Yes — review needed')).toBeTruthy();
 });
 
+it('shows the oversized-line quarantine count for a source', () => {
+  render(<Sources status={{
+    running: true,
+    files: [{
+      path: 'oversized.log', source: 'ssh', missing: false, offset: 262145,
+      file_line_number: 0, lines_processed: 0, oversized_lines: 2,
+    }],
+  }} loading={false} />);
+
+  expect(screen.getByText('Oversized lines quarantined')).toBeTruthy();
+  expect(screen.getByText('2 quarantined')).toBeTruthy();
+});
+
 it('saves validated live-source inputs without exposing AI settings as editable', async () => {
   const onSave = vi.fn(async files => files);
   const user = userEvent.setup();

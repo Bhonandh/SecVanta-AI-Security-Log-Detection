@@ -4,6 +4,7 @@ import logging
 import os
 import time
 
+from config import get_env
 from database import store
 from live.tailer import LogTailer, _identity, _open_file, validate_path
 
@@ -56,7 +57,7 @@ class LiveManager:
             config = await asyncio.to_thread(store.get_live_configuration)
             if not config["files"]:
                 raise ValueError("Configure at least one live log file")
-            monitor = await asyncio.to_thread(LogTailer, config["files"])
+            monitor = await asyncio.to_thread(LogTailer, config["files"], quarantine_oversized=True)
             try:
                 await asyncio.to_thread(store.save_live_configuration, config["files"], True)
             except BaseException:
@@ -80,7 +81,11 @@ class LiveManager:
     async def _run(self, monitor, files):
         try:
             while not self._stop.is_set():
-                await asyncio.to_thread(monitor.poll_once)
+                results = await asyncio.to_thread(monitor.poll_once)
+                recoverable_error = next((item["error"] for item in results if item.get("error")), None)
+                if recoverable_error:
+                    self._error = recoverable_error
+                    logger.warning("%s", recoverable_error)
                 try:
                     await asyncio.wait_for(self._stop.wait(), timeout=POLL_SECONDS)
                 except asyncio.TimeoutError:
@@ -96,7 +101,7 @@ class LiveManager:
 
     @staticmethod
     def _files_status(files, monitor):
-        root = os.getenv("SECVANTA_LIVE_LOG_DIR")
+        root = get_env("LIVE_LOG_DIR")
         if not root and files:
             raise ValueError("SECVANTA_LIVE_LOG_DIR is not configured")
         root = os.path.realpath(root) if root else None
@@ -139,7 +144,7 @@ class LiveManager:
             **item,
             **file_stats.get(item["path"], {
                 "lines_processed": 0, "parse_errors": 0, "rotations": 0,
-                "truncations": 0, "possible_gap": False,
+                "truncations": 0, "oversized_lines": 0, "possible_gap": False,
             }),
         } for item in files]
         events = await asyncio.to_thread(store.get_live_ingestion_events, 50)

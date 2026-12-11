@@ -6,6 +6,7 @@ import stat
 import threading
 
 from collectors.mixed import parse_mixed_log_text
+from config import get_env
 from database import store
 
 MAX_BATCH_LINES = 100
@@ -71,8 +72,8 @@ def _head(stream, size):
 class LogTailer:
     """Poll relative paths; unconsumed bytes remain on disk or in an open rotated file."""
 
-    def __init__(self, files, root=None, batch_lines=MAX_BATCH_LINES):
-        root = root if root is not None else os.getenv("SECVANTA_LIVE_LOG_DIR")
+    def __init__(self, files, root=None, batch_lines=MAX_BATCH_LINES, quarantine_oversized=False):
+        root = root if root is not None else get_env("LIVE_LOG_DIR")
         if not root:
             raise ValueError("SECVANTA_LIVE_LOG_DIR is not configured")
         self.root = os.path.realpath(root)
@@ -83,6 +84,7 @@ class LogTailer:
         if len(files) > MAX_FILES:
             raise ValueError("Too many log files")
         self.batch_lines = batch_lines
+        self.quarantine_oversized = quarantine_oversized
         self.files = []
         seen = set()
         for item in files:
@@ -137,6 +139,28 @@ class LogTailer:
         with _ingest_lock, store.atomic():
             store.set_live_offset(item["key"], info.st_ino, info.st_dev, 0, 0, 0, "")
 
+    def _advance_quarantined_line(self, item, stream, info, offset, file_line, byte_count,
+                                  display_path, *, started):
+        from app import _ingest_lock
+
+        new_offset = offset + byte_count
+        head_size = min(new_offset, HEAD_BYTES)
+        error = f"Unterminated oversized log line quarantined: {display_path}" if started else None
+        with _ingest_lock, store.atomic():
+            store.set_live_offset(
+                item["key"], info.st_ino, info.st_dev, new_offset, file_line,
+                head_size, _head(stream, head_size), discarding_line=True,
+            )
+            if started:
+                store.add_live_ingestion_event(
+                    item["path"], "oversized_line",
+                    f"Quarantined an unterminated line after it exceeded {MAX_READ_BYTES} bytes",
+                )
+        return {
+            "path": item["path"], "missing": False, "offset": new_offset,
+            "lines_read": 0, "error": error,
+        }
+
     def _read_batch(self, item, stream, display_path):
         from app import _parse_single_source, _process_analysis_events
 
@@ -144,17 +168,28 @@ class LogTailer:
         previous = store.get_live_offset(item["key"])
         if previous and (previous["device"], previous["inode"]) == _identity(info):
             offset, file_line = previous["offset"], previous["line_number"]
+            discarding_line = bool(previous.get("discarding_line", False))
             if (info.st_size < offset or
                     (previous["head_size"] and
                      _head(stream, previous["head_size"]) != previous["head_hash"])):
                 self._transition(item, stream, "truncation", "File was truncated or rewritten", True)
-                offset, file_line = 0, 0
+                offset, file_line, discarding_line = 0, 0, False
         else:
-            offset, file_line = 0, 0
+            offset, file_line, discarding_line = 0, 0, False
         stream.seek(offset)
         data = stream.read(MAX_READ_BYTES + 1)
         position = 0
         lines = []
+        if discarding_line:
+            end = data.find(b"\n")
+            if end < 0:
+                if data:
+                    return self._advance_quarantined_line(
+                        item, stream, info, offset, file_line, len(data), display_path, started=False,
+                    )
+                return {"path": item["path"], "missing": False, "offset": offset, "lines_read": 0}
+            position = end + 1
+            file_line += 1
         while len(lines) < self.batch_lines:
             end = data.find(b"\n", position)
             if end < 0:
@@ -162,8 +197,24 @@ class LogTailer:
             lines.append(data[position:end].removesuffix(b"\r").decode("utf-8", errors="replace"))
             position = end + 1
         if not lines:
-            if len(data) > MAX_READ_BYTES:
-                raise ValueError(f"Unterminated log line exceeds {MAX_READ_BYTES} bytes: {display_path}")
+            if len(data) - position > MAX_READ_BYTES:
+                if not self.quarantine_oversized:
+                    raise ValueError(f"Unterminated log line exceeds {MAX_READ_BYTES} bytes: {display_path}")
+                return self._advance_quarantined_line(
+                    item, stream, info, offset + position, file_line, len(data) - position,
+                    display_path, started=True,
+                )
+            if position:
+                new_offset = offset + position
+                head_size = min(new_offset, HEAD_BYTES)
+                from app import _ingest_lock
+
+                with _ingest_lock, store.atomic():
+                    store.set_live_offset(
+                        item["key"], info.st_ino, info.st_dev, new_offset, file_line,
+                        head_size, _head(stream, head_size),
+                    )
+                return {"path": item["path"], "missing": False, "offset": new_offset, "lines_read": 0}
             return {"path": item["path"], "missing": False, "offset": offset, "lines_read": 0}
         text = "\n".join(lines) + "\n"
         parsed = parse_mixed_log_text(text) if item["source"] == "auto" else _parse_single_source(text, item["source"])

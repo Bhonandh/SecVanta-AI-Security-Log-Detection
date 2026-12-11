@@ -100,7 +100,8 @@ CREATE TABLE IF NOT EXISTS live_configuration (
 CREATE TABLE IF NOT EXISTS live_offsets (
     path TEXT PRIMARY KEY, inode INTEGER NOT NULL, device INTEGER NOT NULL,
     offset INTEGER NOT NULL, line_number INTEGER NOT NULL,
-    head_size INTEGER NOT NULL DEFAULT 0, head_hash TEXT NOT NULL DEFAULT ''
+    head_size INTEGER NOT NULL DEFAULT 0, head_hash TEXT NOT NULL DEFAULT '',
+    discarding_line INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS live_ingestion_events (
     id INTEGER PRIMARY KEY, path TEXT NOT NULL, kind TEXT NOT NULL,
@@ -207,6 +208,8 @@ def _initialize(conn, db_path):
             conn.execute('ALTER TABLE live_offsets ADD COLUMN head_size INTEGER NOT NULL DEFAULT 0')
         if 'head_hash' not in live_columns:
             conn.execute("ALTER TABLE live_offsets ADD COLUMN head_hash TEXT NOT NULL DEFAULT ''")
+        if 'discarding_line' not in live_columns:
+            conn.execute('ALTER TABLE live_offsets ADD COLUMN discarding_line INTEGER NOT NULL DEFAULT 0')
         live_config_columns = {row['name'] for row in conn.execute('PRAGMA table_info(live_configuration)')}
         if 'ai_auto' not in live_config_columns:
             conn.execute('ALTER TABLE live_configuration ADD COLUMN ai_auto INTEGER NOT NULL DEFAULT 0')
@@ -824,6 +827,7 @@ def get_live_summary():
                             WHERE s.singleton=1''').fetchone()
         events = conn.execute('''SELECT COUNT(*) FILTER (WHERE kind='rotation') rotations,
                               COUNT(*) FILTER (WHERE kind='truncation') truncations,
+                              COUNT(*) FILTER (WHERE kind='oversized_line') oversized_lines,
                               COALESCE(MAX(possible_gap),0) possible_gap FROM live_ingestion_events''').fetchone()
         return {
             'batch_id': row['id'] if row else None,
@@ -833,6 +837,7 @@ def get_live_summary():
             'last_event_time': row['last_event_time'] if row else None,
             'rotations_detected': events['rotations'],
             'truncations_detected': events['truncations'],
+            'oversized_lines': events['oversized_lines'],
             'possible_gap': bool(events['possible_gap']),
         }
 
@@ -850,6 +855,7 @@ def get_live_file_stats():
             event_rows = conn.execute('''SELECT path,
                                          SUM(CASE WHEN kind='rotation' THEN 1 ELSE 0 END) AS rotations,
                                          SUM(CASE WHEN kind='truncation' THEN 1 ELSE 0 END) AS truncations,
+                                         SUM(CASE WHEN kind='oversized_line' THEN 1 ELSE 0 END) AS oversized_lines,
                                          MAX(possible_gap) AS possible_gap
                                          FROM live_ingestion_events GROUP BY path''').fetchall()
         result = {
@@ -858,6 +864,7 @@ def get_live_file_stats():
                 'parse_errors': row['parse_errors'],
                 'rotations': 0,
                 'truncations': 0,
+                'oversized_lines': 0,
                 'possible_gap': False,
             }
             for row in line_rows
@@ -868,10 +875,12 @@ def get_live_file_stats():
                 'parse_errors': 0,
                 'rotations': 0,
                 'truncations': 0,
+                'oversized_lines': 0,
                 'possible_gap': False,
             }).update({
                 'rotations': row['rotations'],
                 'truncations': row['truncations'],
+                'oversized_lines': row['oversized_lines'],
                 'possible_gap': bool(row['possible_gap']),
             })
         return result
@@ -1001,14 +1010,18 @@ def append_live_batch(batch_id, lines_read, ingested, duplicates, ignored, error
                                      json.dumps(counts), batch_id))
 
 
-def set_live_offset(path, inode, device, offset, file_line_number, head_size, head_hash):
+def set_live_offset(path, inode, device, offset, file_line_number, head_size, head_hash,
+                    discarding_line=False):
     with _db() as conn:
-        conn.execute('''INSERT INTO live_offsets(path,inode,device,offset,line_number,head_size,head_hash)
-                        VALUES(?,?,?,?,?,?,?)
+        conn.execute('''INSERT INTO live_offsets
+                        (path,inode,device,offset,line_number,head_size,head_hash,discarding_line)
+                        VALUES(?,?,?,?,?,?,?,?)
                         ON CONFLICT(path) DO UPDATE SET inode=excluded.inode,device=excluded.device,
                         offset=excluded.offset,line_number=excluded.line_number,
-                        head_size=excluded.head_size,head_hash=excluded.head_hash''',
-                     (path, inode, device, offset, file_line_number, head_size, head_hash))
+                        head_size=excluded.head_size,head_hash=excluded.head_hash,
+                        discarding_line=excluded.discarding_line''',
+                     (path, inode, device, offset, file_line_number, head_size, head_hash,
+                      int(discarding_line)))
 
 
 def add_live_ingestion_event(path, kind, detail, lines_drained=0, possible_gap=False):

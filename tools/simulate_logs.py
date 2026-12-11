@@ -15,7 +15,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from live.tailer import _open_file, validate_path
-from config import settings
+from config import get_env, settings
 from detections.prompt_injection import matches_text
 
 
@@ -29,8 +29,8 @@ def low_and_slow_interval():
     return settings.apache_activity_window * 60 + 1
 
 
-def make_line(scenario, index, rng, now):
-    ip = "192.0.2.100"
+def make_line(scenario, index, rng, now, source_ip="192.0.2.100"):
+    ip = source_ip
     stamp = now.astimezone(timezone.utc)
     if scenario == "normal":
         ip = str(ipaddress.IPv6Address(int(ipaddress.IPv6Address("2001:db8::")) + index + 1))
@@ -101,7 +101,7 @@ def append_lines(root, filename, lines):
             stream.write(line + "\n")
 
 
-def rotation_step(root, filename, step, seed):
+def rotation_step(root, filename, step, seed, source_ip="192.0.2.100"):
     validate_path(root, filename)
     count = settings.ssh_brute_force_threshold
     if count < 1:
@@ -111,7 +111,7 @@ def rotation_step(root, filename, step, seed):
     if step == 1:
         normal = [make_line("normal", index * 2, rng, datetime.now(timezone.utc)) for index in range(3)]
         rng = random.Random(seed)
-        attacks = [make_line("ssh_bruteforce", index, rng, datetime.now(timezone.utc))
+        attacks = [make_line("ssh_bruteforce", index, rng, datetime.now(timezone.utc), source_ip)
                    for index in range(before)]
         append_lines(root, filename, normal + attacks)
     elif step == 2:
@@ -122,7 +122,7 @@ def rotation_step(root, filename, step, seed):
     elif step == 3:
         for _ in range(before):
             rng.randrange(40000, 60000)
-        attacks = [make_line("ssh_bruteforce", index, rng, datetime.now(timezone.utc))
+        attacks = [make_line("ssh_bruteforce", index, rng, datetime.now(timezone.utc), source_ip)
                    for index in range(before, count)]
         append_lines(root, filename, attacks)
     elif step == 4:
@@ -139,7 +139,7 @@ def rotation_step(root, filename, step, seed):
             if (rotated.st_dev, rotated.st_ino) != (info.st_dev, info.st_ino):
                 raise OSError("Rotated file changed before deletion")
             os.unlink(name + ".2", dir_fd=directory)
-        append_lines(root, filename, [make_line("normal", 200, rng, datetime.now(timezone.utc))])
+        append_lines(root, filename, [make_line("normal", 200, rng, datetime.now(timezone.utc), source_ip)])
     elif step == 5:
         validate_path(root, filename + ".copy")
         source, info = _open_file(root, filename)
@@ -153,7 +153,7 @@ def rotation_step(root, filename, step, seed):
                 if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
                     raise OSError("Log file changed before truncation")
                 os.ftruncate(output.fileno(), 0)
-                output.write(make_line("normal", 202, rng, datetime.now(timezone.utc)) + "\n")
+                output.write(make_line("normal", 202, rng, datetime.now(timezone.utc), source_ip) + "\n")
     else:
         raise ValueError("Invalid rotation step")
 
@@ -167,7 +167,12 @@ def main(argv=None):
     parser.add_argument("--count", type=int, default=0, help="Number of lines (0 runs until interrupted)")
     parser.add_argument("--rotation-step", type=int, choices=range(1, 6), help="Run one rotation demo stage")
     parser.add_argument("--pause", type=float, default=2.0, help="Seconds between rotation demo stages")
+    parser.add_argument("--source-ip", default="192.0.2.100", help="Source IP address for generated attack records")
     args = parser.parse_args(argv)
+    try:
+        source_ip = str(ipaddress.ip_address(args.source_ip))
+    except ValueError:
+        parser.error("--source-ip must be a valid IP address")
     if not math.isfinite(args.rate) or args.rate <= 0 or args.count < 0 or not math.isfinite(args.pause) or args.pause < 0:
         parser.error("--rate must be positive; --count and --pause must be non-negative")
     if args.rotation_step and args.scenario != "rotation_demo":
@@ -176,7 +181,7 @@ def main(argv=None):
         interval = max(1 / args.rate, low_and_slow_interval()) if args.scenario == "low_and_slow" else 1 / args.rate
     except ValueError as exc:
         parser.error(str(exc))
-    root = os.getenv("SECVANTA_LIVE_LOG_DIR")
+    root = get_env("LIVE_LOG_DIR")
     if not root or not os.path.isdir(root):
         parser.error("SECVANTA_LIVE_LOG_DIR must name an existing directory")
     root = os.path.realpath(root)
@@ -184,7 +189,7 @@ def main(argv=None):
         try:
             stages = [args.rotation_step] if args.rotation_step else range(1, 6)
             for step in stages:
-                rotation_step(root, args.file, step, args.seed)
+                rotation_step(root, args.file, step, args.seed, source_ip)
                 print(f"Rotation demo stage {step} complete", flush=True)
                 if not args.rotation_step and step < 5:
                     time.sleep(args.pause)
@@ -201,7 +206,7 @@ def main(argv=None):
         index = 0
         while not args.count or index < args.count:
             try:
-                line = make_line(args.scenario, index, rng, datetime.now(timezone.utc))
+                line = make_line(args.scenario, index, rng, datetime.now(timezone.utc), source_ip)
             except ValueError as exc:
                 parser.error(str(exc))
             stream.write(line + "\n")

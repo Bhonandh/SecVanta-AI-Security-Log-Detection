@@ -49,6 +49,7 @@ export default function LiveMonitoring({
   const [refreshToken, setRefreshToken] = useState(0);
   const cursor = useRef(0);
   const anomalyCursor = useRef(0);
+  const pollDelay = useRef(2000);
   const pendingItems = useRef([]);
   const pendingUpdates = useRef([]);
   const highlightTimers = useRef(new Set());
@@ -70,6 +71,7 @@ export default function LiveMonitoring({
     let active = true;
     let timer;
     async function poll() {
+      let nextDelay = pollDelay.current;
       try {
         const [statusResponse, feedResponse, seriesResponse, entitiesResponse, incidentsResponse, liveIncidentsResponse, phaseResults, detailResponse] = await Promise.all([
           apiFetch('/live/status'), apiFetch(`/live/feed?since=${cursor.current}`),
@@ -89,6 +91,8 @@ export default function LiveMonitoring({
           entitiesResponse.json(), incidentsResponse.json(), liveIncidentsResponse.json(),
         ]);
         if (!active) return;
+        pollDelay.current = 2000;
+        nextDelay = 2000;
         setStatus(nextStatus);
         cursor.current = feed.next_id ?? cursor.current;
         if (Array.isArray(feed.updated_alerts) && feed.updated_alerts.length) {
@@ -154,11 +158,12 @@ export default function LiveMonitoring({
       } catch (e) {
         if (active) {
           setError(e.message);
+          pollDelay.current = Math.min(pollDelay.current * 2, 30000);
         }
       } finally {
         if (active) {
           setLoading(false);
-          timer = window.setTimeout(poll, 2000);
+          timer = window.setTimeout(poll, nextDelay);
         }
       }
     }

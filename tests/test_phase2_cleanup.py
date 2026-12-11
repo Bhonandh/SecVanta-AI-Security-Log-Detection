@@ -189,3 +189,28 @@ def test_compose_requires_a_password(tmp_path):
     )
     assert result.returncode != 0
     assert "Set SECVANTA_PASSWORD or SENTINEL_PASSWORD" in result.stderr
+
+
+def test_compose_forwards_ai_provider_and_model_defaults(tmp_path):
+    if not shutil.which("docker"):
+        pytest.skip("Docker Compose is not installed")
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(tmp_path),
+        "SECVANTA_PASSWORD": "compose-test-password",
+        "SECVANTA_AI_PROVIDER": "groq",
+        "GROQ_MODEL": "test-groq-model",
+        "GEMINI_MODEL": "test-gemini-model",
+    }
+    version = subprocess.run(["docker", "compose", "version"], env=env, capture_output=True, text=True)
+    if version.returncode:
+        pytest.skip("Docker Compose is not installed")
+    compose = Path(__file__).resolve().parents[1] / "docker-compose.yml"
+    result = subprocess.run(
+        ["docker", "compose", "-f", str(compose), "--env-file", "/dev/null", "config", "--format", "json"],
+        env=env, capture_output=True, text=True, check=True,
+    )
+    service = json.loads(result.stdout)["services"]["sentinelai"]
+    assert service["environment"]["SECVANTA_AI_PROVIDER"] == "groq"
+    assert service["environment"]["GROQ_MODEL"] == "test-groq-model"
+    assert service["environment"]["GEMINI_MODEL"] == "test-gemini-model"

@@ -50,6 +50,7 @@ from live.anomaly import drain as drain_live_anomalies, rule_windows, status as 
 
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 MAX_UPLOAD_REQUEST_BYTES = MAX_UPLOAD_BYTES + 64 * 1024
+MAX_SQLITE_INTEGER = 2**63 - 1
 security = HTTPBasic(auto_error=False)
 _rate_hits = {}
 _rate_lock = threading.Lock()
@@ -576,7 +577,7 @@ def stats():
 def dashboard_records(
     kind: Literal["events", "findings", "critical", "incidents"],
     limit: int = Query(default=25, ge=1, le=100),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=MAX_SQLITE_INTEGER),
     search: str | None = Query(default=None, max_length=200),
     source: Literal["ssh_login", "apache_access", "edr", "dns", "dhcp", "sqlserver_audit", "postgresql_audit"] | None = None,
     severity: Literal["CRITICAL", "HIGH", "MEDIUM", "LOW"] | None = None,
@@ -595,7 +596,7 @@ def dashboard_event_counts():
 
 @api.get("/analysis")
 def analysis_history(limit: int = Query(default=100, ge=1, le=500),
-                     offset: int = Query(default=0, ge=0)):
+                     offset: int = Query(default=0, ge=0, le=MAX_SQLITE_INTEGER)):
     return store.list_analysis_batches(limit=limit, offset=offset)
 
 
@@ -636,7 +637,7 @@ async def live_status(request: Request):
 
 
 @api.get("/live/feed")
-def live_feed(since: int = Query(default=0, ge=0)):
+def live_feed(since: int = Query(default=0, ge=0, le=MAX_SQLITE_INTEGER)):
     items = store.get_live_feed(since)
     updates = store.get_live_prompt_injection_updates(since) if since else []
     return {"items": items, "next_id": items[-1]["id"] if items else since, "updated_alerts": updates}
@@ -676,7 +677,7 @@ def live_ml_status():
 
 
 @api.get("/live/anomalies")
-def live_anomalies(since: int = Query(default=0, ge=0)):
+def live_anomalies(since: int = Query(default=0, ge=0, le=MAX_SQLITE_INTEGER)):
     items = store.get_live_anomalies(since)
     return {"items": items, "next_id": items[-1]["id"] if items else since}
 

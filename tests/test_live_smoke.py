@@ -1,5 +1,6 @@
 import pytest
 
+from tools import live_smoke
 from tools.live_smoke import SmokeTestError, run_smoke
 
 
@@ -79,3 +80,20 @@ def test_smoke_assertions_fail_on_unexpected_results(failure):
         run_smoke(api, simulate, brute_force_threshold=5, timeout=0.01, poll_interval=0)
     assert api.status["running"] is False
     assert api.status["files"] == [{"path": "existing.log", "source": "ssh"}]
+
+
+def test_smoke_simulator_uses_a_distinct_source_ip_per_run(monkeypatch):
+    commands = []
+
+    def fake_run(command, **_kwargs):
+        commands.append(command)
+
+    monkeypatch.setattr(live_smoke.subprocess, "run", fake_run)
+    live_smoke._run_simulator("ssh_bruteforce", "live-smoke-11111111111141118111111111111111.log", 5, 42)
+    live_smoke._run_simulator("ssh_bruteforce", "live-smoke-22222222222242228222222222222222.log", 5, 42)
+
+    source_ips = [
+        command[command.index("--source-ip") + 1]
+        for command in commands
+    ]
+    assert len(set(source_ips)) == 2

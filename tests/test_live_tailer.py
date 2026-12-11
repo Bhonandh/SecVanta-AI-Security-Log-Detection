@@ -1,3 +1,5 @@
+import sqlite3
+
 import pytest
 
 import app as app_module
@@ -30,6 +32,35 @@ def test_resume_and_partial_lines(isolated_store, tmp_path):
     assert [item["file_line_number"] for item in batch["line_results"]] == [1, 2]
     assert [item["path"] for item in batch["line_results"]] == ["auth.log", "auth.log"]
     assert {item["raw_log"] for item in batch["events"]} == {first, second}
+
+
+def test_tailer_accepts_legacy_live_directory_and_prefers_secventa_name(isolated_store, tmp_path, monkeypatch):
+    legacy_root = tmp_path / "legacy"
+    current_root = tmp_path / "current"
+    legacy_root.mkdir()
+    current_root.mkdir()
+    monkeypatch.delenv("SECVANTA_LIVE_LOG_DIR", raising=False)
+    monkeypatch.setenv("SENTINEL_LIVE_LOG_DIR", str(legacy_root))
+    assert LogTailer([], root=None).root == str(legacy_root)
+
+    monkeypatch.setenv("SECVANTA_LIVE_LOG_DIR", str(current_root))
+    assert LogTailer([], root=None).root == str(current_root)
+
+
+def test_live_offsets_migrate_discard_state_additively(tmp_path, monkeypatch):
+    database = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            """CREATE TABLE live_offsets (
+                path TEXT PRIMARY KEY, inode INTEGER NOT NULL, device INTEGER NOT NULL,
+                offset INTEGER NOT NULL, line_number INTEGER NOT NULL,
+                head_size INTEGER NOT NULL DEFAULT 0, head_hash TEXT NOT NULL DEFAULT ''
+            )"""
+        )
+    monkeypatch.setattr(store, "DB_PATH", str(database))
+    with store._db() as connection:
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(live_offsets)")}
+    assert "discarding_line" in columns
 
 
 def test_rotation_and_truncation(isolated_store, tmp_path):

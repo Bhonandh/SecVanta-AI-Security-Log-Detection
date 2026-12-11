@@ -7,7 +7,7 @@ function IngestionEvents({ events }) {
       <time>{event.created_at}</time><b>{event.kind.replaceAll('_', ' ')}</b>
       {event.possible_gap ? <span className="live-gap-warning">Possible gap</span> : null}
       <p>{event.detail}</p>
-    </li>)}</ol> : <p className="live-empty">No rotation, truncation, or gap events recorded.</p>}
+    </li>)}</ol> : <p className="live-empty">No ingestion events recorded.</p>}
   </div>;
 }
 
@@ -39,6 +39,7 @@ export default function Sources({ status, mlStatus, loading, error, onRetry, onN
           <div><dt>Parse errors</dt><dd>{file.parse_errors ?? '—'}</dd></div>
           <div><dt>Rotations</dt><dd>{file.rotations ?? 0}</dd></div>
           <div><dt>Truncations</dt><dd>{file.truncations ?? 0}</dd></div>
+          <div><dt>Oversized lines quarantined</dt><dd>{file.oversized_lines ?? 0} quarantined</dd></div>
           <div><dt>Possible gap</dt><dd>{file.possible_gap ? 'Yes — review needed' : 'No recorded gap'}</dd></div>
         </dl>
         {file.missing && <p className="live-source-warning" role="status">Configured file is not currently available.</p>}

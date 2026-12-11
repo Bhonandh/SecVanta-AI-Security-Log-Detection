@@ -1,6 +1,7 @@
 """Smoke-test live ingestion against a running SecVanta instance."""
 import argparse
 import base64
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,7 @@ import time
 from typing import Any, Callable, Protocol
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -181,11 +182,20 @@ def run_smoke(
 
 def _run_simulator(scenario: str, filename: str, count: int, seed: int) -> None:
     script = Path(__file__).with_name("simulate_logs.py")
+    run_id = Path(filename).stem.rsplit("-", 1)[-1]
+    try:
+        run_uuid = UUID(hex=run_id)
+    except ValueError as exc:
+        raise SmokeTestError("Smoke-test filename has an invalid run identifier") from exc
+    source_ip = str(ipaddress.IPv6Address(
+        int(ipaddress.IPv6Address("2001:db8::")) | (run_uuid.int & ((1 << 96) - 1))
+    ))
     try:
         subprocess.run(
             [
                 sys.executable, str(script), "--file", filename, "--scenario", scenario,
                 "--seed", str(seed), "--rate", "1000", "--count", str(count),
+                "--source-ip", source_ip,
             ],
             check=True,
             capture_output=True,

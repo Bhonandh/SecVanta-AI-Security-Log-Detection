@@ -83,6 +83,43 @@ it('shows loading, empty and error states', async () => {
   expect((await screen.findByRole('alert')).textContent).toContain('Offline');
 });
 
+it('backs off after poll errors and resets the delay after success', async () => {
+  vi.useFakeTimers();
+  let statusCalls = 0;
+  const apiFetch = vi.fn(async path => {
+    if (path === '/live/status') {
+      statusCalls += 1;
+      if (statusCalls <= 3) throw new Error('Offline');
+      return { json: async () => status };
+    }
+    if (path.startsWith('/live/feed')) return { json: async () => ({ items: [], next_id: 0 }) };
+    if (path === '/live/series?minutes=60') return { json: async () => ({ anchor: null, points: [] }) };
+    if (path.startsWith('/live/entities')) return { json: async () => ({ minutes: 5, ips: [], users: [], paths: [] }) };
+    if (path.startsWith('/incidents')) return { json: async () => [] };
+    if (path.startsWith('/live/anomalies')) return { json: async () => ({ items: [], next_id: 0 }) };
+    return { json: async () => ({}) };
+  });
+  render(<LiveMonitoring apiFetch={apiFetch} openIncident={vi.fn()} />);
+  await act(async () => {});
+  expect(statusCalls).toBe(1);
+  expect(screen.getByRole('alert').textContent).toContain('Offline');
+
+  await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+  expect(statusCalls).toBe(2);
+  await act(async () => { await vi.advanceTimersByTimeAsync(3999); });
+  expect(statusCalls).toBe(2);
+  expect(screen.getByRole('alert').textContent).toContain('Offline');
+  await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+  expect(statusCalls).toBe(3);
+  await act(async () => { await vi.advanceTimersByTimeAsync(7999); });
+  expect(statusCalls).toBe(3);
+  await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+  expect(statusCalls).toBe(4);
+  expect(screen.queryByRole('alert')).toBeNull();
+  await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+  expect(statusCalls).toBe(5);
+});
+
 it('polls live metrics and detections without interaction', async () => {
   vi.useFakeTimers();
   let feedCalls = 0;

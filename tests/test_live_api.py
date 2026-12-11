@@ -2,6 +2,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import time
 
+import pytest
 from fastapi.testclient import TestClient
 
 import app as app_module
@@ -197,6 +198,22 @@ def test_config_lifecycle_status_and_live_only_feed(client, isolated_store, monk
     assert store.get_live_configuration()["running"] is False
 
 
+def test_live_service_uses_live_directory_alias_precedence(isolated_store, tmp_path, monkeypatch):
+    from live.service import LiveManager
+
+    legacy_root = tmp_path / "legacy"
+    current_root = tmp_path / "current"
+    legacy_root.mkdir()
+    current_root.mkdir()
+    (legacy_root / "legacy.log").touch()
+    monkeypatch.delenv("SECVANTA_LIVE_LOG_DIR", raising=False)
+    monkeypatch.setenv("SENTINEL_LIVE_LOG_DIR", str(legacy_root))
+    files = [{"path": "legacy.log", "source": "ssh"}]
+    assert LiveManager._files_status(files, None)[0]["missing"] is False
+    monkeypatch.setenv("SECVANTA_LIVE_LOG_DIR", str(current_root))
+    assert LiveManager._files_status(files, None)[0]["missing"] is True
+
+
 def test_lifespan_resumes_monitoring_after_restart(isolated_store, monkeypatch):
     root = isolated_store / "logs"
     root.mkdir()
@@ -233,3 +250,39 @@ def test_worker_failure_is_visible_and_stops_monitoring(client, isolated_store, 
     status = client.post("/api/live/stop").json()
     assert not status["running"]
     assert store.get_live_configuration()["running"] is False
+
+
+def test_oversized_line_is_quarantined_without_stopping_other_sources(client, isolated_store, monkeypatch):
+    root = isolated_store / "logs"
+    root.mkdir()
+    monkeypatch.setenv("SECVANTA_LIVE_LOG_DIR", str(root))
+    (root / "oversized.log").write_bytes(b"x" * (MAX_READ_BYTES + 1))
+    (root / "auth.log").write_text(lines(count=1)[0] + "\n")
+    config = {"files": [
+        {"path": "oversized.log", "source": "ssh"},
+        {"path": "auth.log", "source": "ssh"},
+    ]}
+    assert client.put("/api/live/config", json=config).status_code == 200
+    assert client.post("/api/live/start").status_code == 200
+
+    status = wait_status(client, lambda item: item["lines_processed"] == 1)
+    assert status["running"] is True
+    assert "oversized" in status["last_error"].lower()
+    oversized = next(item for item in status["files"] if item["path"] == "oversized.log")
+    assert oversized["oversized_lines"] == 1
+    assert oversized["offset"] == MAX_READ_BYTES + 1
+    assert store.get_live_ingestion_events()[-1]["kind"] == "oversized_line"
+    assert client.post("/api/live/stop").json()["running"] is False
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        f"/api/dashboard/records?kind=events&offset={2**63}",
+        f"/api/analysis?offset={2**63}",
+        f"/api/live/feed?since={2**63}",
+        f"/api/live/anomalies?since={2**63}",
+    ],
+)
+def test_large_pagination_cursors_return_422(client, url):
+    assert client.get(url).status_code == 422
