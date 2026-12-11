@@ -86,5 +86,26 @@ export default function LiveSettings({ status, mlStatus, aiStatus, onSave, onTog
         {mlStatus.demo_seeded && <p>Demo: synthetic baseline loaded</p>}
       </> : <p>Model and provider configuration unavailable.</p>}
     </section>
+    <section className="live-panel live-storage-config">
+      <header className="live-panel-heading"><div><p>SYSTEM STORAGE</p><h2>Database and retention</h2></div>
+        <span>Read-only status</span></header>
+      {status?.storage ? <>
+        <p>Database size: {Number(status.storage.database_size_bytes || 0).toLocaleString()} bytes</p>
+        <p>Retention: {status.storage.retention_days > 0
+          ? `${status.storage.retention_days} days` : 'Off'}</p>
+        <p>Last cleanup: {status.storage.last_run_at || 'Never'}</p>
+        <ul>
+          <li>Logs: {status.storage.row_counts?.logs ?? 0}</li>
+          <li>Alerts: {status.storage.row_counts?.alerts ?? 0}</li>
+          <li>Incidents: {status.storage.row_counts?.incidents ?? 0}</li>
+          <li>Analysis batches: {status.storage.row_counts?.analysis_batches ?? 0}</li>
+          <li>Analysis events: {status.storage.row_counts?.analysis_events ?? 0}</li>
+          <li>Analysis lines: {status.storage.row_counts?.analysis_lines ?? 0}</li>
+          <li>Live ingestion events: {status.storage.row_counts?.live_ingestion_events ?? 0}</li>
+          <li>ML baseline buckets: {status.storage.row_counts?.ml_baseline_buckets ?? 0}</li>
+          <li>ML pending events: {status.storage.row_counts?.ml_pending_events ?? 0}</li>
+        </ul>
+      </> : <p>Storage status unavailable.</p>}
+    </section>
   </div>;
 }

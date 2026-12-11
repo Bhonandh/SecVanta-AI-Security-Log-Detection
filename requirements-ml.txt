@@ -1,2 +1,2 @@
 -r requirements.txt
-scikit-learn>=1.5
+scikit-learn>=1.10,<2.0

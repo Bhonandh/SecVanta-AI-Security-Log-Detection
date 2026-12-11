@@ -1,4 +1,5 @@
 """SecVanta FastAPI application."""
+import asyncio
 import csv
 import ipaddress
 import io
@@ -6,6 +7,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import sys
 import threading
 import time
@@ -66,6 +68,7 @@ _auth_failures = {}
 _AUTH_LOCKOUT_SECONDS = 60
 _AUTH_FAILURE_MAX_KEYS = 4096
 logger = logging.getLogger(__name__)
+RETENTION_INTERVAL_SECONDS = 24 * 60 * 60
 
 
 class RequestBodyLimitMiddleware:
@@ -559,6 +562,19 @@ def _process_ingestion(source, parser_type):
 async def lifespan(_app):
     _warn_multiple_workers()
     store.get_stats()
+    retention_days = store.retention_days()
+    retention_task = None
+    retention_stop = None
+    retention_thread_stop = None
+    _app.state.retention_task = None
+    if retention_days:
+        await asyncio.to_thread(store.run_retention, retention_days)
+        retention_stop = asyncio.Event()
+        retention_thread_stop = threading.Event()
+        retention_task = asyncio.create_task(
+            _retention_loop(retention_days, retention_stop, retention_thread_stop),
+        )
+        _app.state.retention_task = retention_task
     correlate_alerts(store.get_alerts(resolved=False, limit=1000))
     manager = LiveManager()
     worker = TriageWorker()
@@ -570,9 +586,30 @@ async def lifespan(_app):
         yield
     finally:
         try:
-            await manager.stop(persist=False)
+            if retention_task:
+                retention_thread_stop.set()
+                retention_stop.set()
+                await retention_task
         finally:
-            await run_in_threadpool(worker.stop)
+            try:
+                await manager.stop(persist=False)
+            finally:
+                await run_in_threadpool(worker.stop)
+
+
+async def _retention_loop(days, stop_event, thread_stop):
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(
+                stop_event.wait(), timeout=RETENTION_INTERVAL_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            try:
+                await asyncio.to_thread(
+                    store.run_retention, days, stop_event=thread_stop,
+                )
+            except (OSError, sqlite3.Error):
+                logger.exception("Scheduled database retention failed; it will retry in 24 hours")
 
 
 def _warn_multiple_workers():

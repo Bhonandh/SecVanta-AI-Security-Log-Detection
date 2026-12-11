@@ -3,8 +3,9 @@
 ## Summary
 
 Initial read-only audit of the repository at `e191bdd` (`Phase2f`). Since then,
-12 of the 15 findings have been fixed in user-requested batches. No commit was
-made.
+12 of the 15 findings have been fully fixed in user-requested batches. Batch 3
+added opt-in retention and bounded dependencies; remaining scope is recorded
+below. No commit was made.
 
 | Severity | Open findings |
 |---|---:|
@@ -16,13 +17,13 @@ made.
 
 ### Remaining risks
 
-1. Logs, analysis batches/evidence, and live ingestion events have no
-   application retention policy, so continuous ingestion can grow the
-   persistent SQLite database until storage is exhausted (AUD-06).
-2. Python dependencies remain open-ended and Docker base-image tags are not
-   pinned (AUD-12).
-3. Historical commits contain inconsistent author-name variants and
-   Co-authored-by trailers (AUD-13); preserve history and avoid adding more.
+1. Retention now removes the requested event, alert, batch, and ML history, but
+   raw rows in `logs` remain unbounded (AUD-06); decide whether they should
+   also expire.
+2. Python dependency ranges now have upper bounds and frontend runtime
+   versions are exact, but Docker base-image tags remain floating (AUD-12).
+3. Historical author metadata remains unchanged; 143 Ruff findings are
+   deferred as style or non-behavioral issues (AUD-13).
 
 ## Findings
 
@@ -37,14 +38,14 @@ production environment.
 | AUD-03 (FIXED: `test_auth_ip_lockout_covers_rotating_usernames`, `test_auth_failure_entries_expire_and_map_stays_capped`) | MEDIUM | Authentication / resource limits | `app.py:67`, `134-192`; `tests/test_batch2_hardening.py` | Send failed Basic-auth requests to a protected route using many unique usernames from one source IP. The regression test now verifies the IP-only bucket locks out at 10 failures, stale entries expire, and the map remains capped. | An unauthenticated client could previously bypass the per-username 10-failure lockout by rotating names and grow process memory with retained keys. | Fixed with per-IP and per-(IP, username) 10-failure/60-second buckets, stale-entry pruning, and a 4,096-key cap. | M |
 | AUD-04 (FIXED: `test_manual_analysis_and_intel_share_limiter_and_retry_after`) | MEDIUM | Provider abuse / rate limits | `app.py:212-239`, `1021-1031`, `1105-1115`, `1193-1203`; `tests/test_batch2_hardening.py` | With valid credentials, call the alert analysis, incident analysis, and public-IP intelligence routes. The regression test verifies the shared per-client limit and `Retry-After` across routes. | Manual calls previously bypassed the automatic-triage limit and could trigger repeated paid LLM requests or threat-intelligence quota use. | Fixed with a configurable shared per-client 10/minute limiter. Existing GET/POST methods were preserved. | M |
 | AUD-05 (FIXED: `test_provider_response_size_or_truncation_uses_rule_fallback`, `test_response_read_cap_is_configurable_and_bounded`, `test_intel_rejects_oversized_response`) | MEDIUM | Outbound response handling | `http_response.py:1-37`; `ai_engine/providers.py:216,248`; `intelligence/intel.py:23`; `tests/test_batch2_hardening.py` | Mock provider and intel responses with an oversized `Content-Length` or a body shorter than its declaration. Tests verify provider failures use the rule-based fallback and intel results become unavailable. | A large or malformed upstream response could previously consume unbounded process memory. | Fixed with a shared configurable 1 MiB bounded reader that rejects oversized declarations and truncated reads. | M |
-| AUD-06 | MEDIUM | Persistence / retention | `database/store.py:26-107` (logs, batches, lines and live events); `database/store.py:168-173` (pending ML events); `app.py:485-520` (lifespan has no retention task) | Run continuous live ingestion or submit batches over time, then observe SQLite table sizes. No configured retention job deletes old logs, batches, evidence, or ingestion events. | Sustained use can exhaust the named Docker data volume and stop ingestion or the service. Query/UI result limits do not bound stored data. | Define a user-approved retention policy, implement transactional cleanup, and expose database-size/retention status. | M |
+| AUD-06 (PARTIAL: `test_retention_is_off_by_default_and_deletes_nothing`, `test_retention_removes_only_expired_data_and_preserves_active_state`, `test_retention_deletes_in_bounded_chunks`, `test_lifespan_runs_retention_at_startup_and_stops_task`, `test_live_status_exposes_retention_and_database_metrics`, `test_storage_size_includes_sqlite_wal_file`, `shows read-only database size, row counts, and retention status`) | MEDIUM | Persistence / retention | `database/store.py:1492-1660`; `app.py:562-614`; `live/service.py:151-160`; `frontend/src/live/LiveSettings.jsx:90-106`; `tests/test_retention.py:35-190` | Set `SECVANTA_RETENTION_DAYS=30`, start the app, and inspect `/api/live/status` and Live Settings; fixture tests verify only eligible rows are deleted and active state survives. | Requested categories are cleaned in bounded transactions, but raw `logs` rows are not deleted and can still grow the SQLite database. | Retention and status UI are implemented. Decision needed whether raw logs should also expire; no deletion was added beyond the explicitly listed categories. | M |
 | AUD-07 (FIXED: `test_oversized_line_is_quarantined_without_stopping_other_sources`, `test_live_offsets_migrate_discard_state_additively`) | MEDIUM | Tailer reliability | `live/tailer.py:140-166`; `live/service.py:80-93`; `tests/test_live_tailer.py::test_oversized_unterminated_line_is_not_silently_discarded` | Put a line exceeding `MAX_READ_BYTES` (256 KiB) without a newline in a configured file and start monitoring. `_read_batch` raises; `_run` records the error, persists `running=False`, and exits. | A single oversized or incomplete source line halts all monitoring for that worker until an operator restarts it. The existing test checks the exception and checkpoint, not the manager's stop/recovery behavior. | Quarantine/skip or incrementally consume oversized lines with a visible error; keep the worker alive for other files and define a recovery policy. | M |
 | AUD-08 (FIXED: `test_compose_forwards_ai_provider_and_model_defaults`) | MEDIUM | Container configuration | `docker-compose.yml:7-22`; `ai_engine/providers.py:13-15`, `229-232`, `258-262`; `README.md:149-156` | Set `SECVANTA_AI_PROVIDER=groq` and `GROQ_MODEL=...` in the Compose environment and inspect `docker compose config`; neither value is passed to the container. `select_provider()` therefore uses its Gemini default. | The documented Groq provider/model choice does not work through Compose even though `GROQ_API_KEY` is passed. | Pass `SECVANTA_AI_PROVIDER` and `GROQ_MODEL` through Compose with documented defaults. | S |
 | AUD-09 (FIXED: `test_origin_check_matches_scheme_host_and_effective_port`, `test_forwarded_proto_requires_trusted_proxy_setting`) | LOW | CSRF / origin validation | `app.py:594-657`; `tests/test_batch2_hardening.py` | Send a state-changing request with a same-host but different-scheme or different-port `Origin`; tests verify rejection. A matching effective origin succeeds. `X-Forwarded-Proto` changes the comparison only when `SECVANTA_TRUSTED_PROXY=true`. | The prior fallback compared only the origin authority to `Host`, omitting scheme/effective-port checks. | Fixed with normalized scheme/host/effective-port comparison and opt-in trusted forwarded-proto handling, documented in README. | S |
 | AUD-10 (FIXED: `backs off after poll errors and resets the delay after success`) | LOW | Live UI polling | `frontend/src/LiveMonitoring.jsx:127-163` | Make one or more live requests fail continuously and observe the next poll. The `finally` block always schedules another poll after 2,000 ms. | The shared loop does not pile up requests, but an outage continues to generate a fixed rate of requests instead of backing off. | Apply bounded exponential backoff with reset after a successful poll. | S |
 | AUD-11 (FIXED: `test_smoke_simulator_uses_a_distinct_source_ip_per_run`; three consecutive `tools/live_smoke.py` runs passed) | LOW | Smoke-test repeatability | `tools/live_smoke.py:87-156`; `tools/simulate_logs.py:32-44` | Run `tools/live_smoke.py` three times against the same persistent database. Run 1 passed; runs 2 and 3 timed out waiting for a new `brute_force` feed item. Each run has a unique filename, but the simulator reuses `192.0.2.100`; existing alert deduplication/cooldown and the feed cursor can leave no new alert ID to observe. | Repeated smoke-test failures are false negatives for this scenario, not evidence that the first successful live pipeline stopped working. | Isolate each smoke run's database/session or use a unique source indicator and assert against both new and existing correlated alerts. | S |
-| AUD-12 | LOW | Reproducibility / dependencies | `requirements.txt:1-5`; `requirements-ml.txt:1-2`; `frontend/package.json:10-17`; `Dockerfile:1-8` | Rebuild after upstream releases. Python requirements use open-ended `>=`, Docker base images use floating `node:22-slim`/`python:3.12-slim` tags, and frontend runtime packages are declared `latest` (the committed lockfile makes the current `npm ci` resolution repeatable). | Builds can resolve different Python packages or base-image contents over time; the lockfile does not pin the Python or image layers. No known vulnerability was found in the audited dependency sets. | Pin Python dependencies and base-image digests; use bounded package versions and keep lockfiles updated through review. | M |
-| AUD-13 | LOW | Repository authorship hygiene | Git metadata: 9 reachable commits contain `Co-authored-by: Copilot` trailers (`f4f150b`, `09756cc`, `5dece00`, `9883157`, `4d54c93`, `edaf7ae`, `c32e7b0`, `cc3d59e`, `6ea6b21`). `git log --all` also reports two author-name variants, 38 commits as `BHONANDH KANDRU` and 2 as `BHONANDH SAI`. | Inspect `git log --all --format='%h %s' --grep='Co-authored-by: Copilot'` and author-name aggregation. | Historical trailers conflict with the repository's Phase 2 instruction not to add them. This is existing history; no commit was made during this audit. | Preserve history; use one configured author identity and omit such trailers in future commits. | S |
+| AUD-12 (PARTIAL: bounded Python requirements and exact frontend runtime versions) | LOW | Reproducibility / dependencies | `requirements.txt:1-5`; `requirements-ml.txt:1-2`; `requirements-dev.txt:1-4`; `frontend/package.json:10-17`; `frontend/package-lock.json:7-20`; `Dockerfile:1-8` | Rebuild after upstream releases. Python requirements now have compatible upper bounds and `npm ci` uses exact runtime versions; Docker still uses floating `node:22-slim`/`python:3.12-slim` tags. | Python and frontend resolution is bounded/repeatable, but base-image contents can still change. No base image was changed as requested. | Consider pinning base-image digests in a separate approved change. | M |
+| AUD-13 (DEFERRED: Ruff style findings; historical author metadata unchanged) | LOW | Repository hygiene / lint | Git metadata: 9 reachable commits contain `Co-authored-by: Copilot` trailers (`f4f150b`, `09756cc`, `5dece00`, `9883157`, `4d54c93`, `edaf7ae`, `c32e7b0`, `cc3d59e`, `6ea6b21`). `git log --all` reports 38 commits as `BHONANDH KANDRU` and 2 as `BHONANDH SAI`. `ruff check .` reports 143 diagnostics; see the rule-count table below. | Inspect the cited Git metadata and run `ruff check .`. | Existing history was not rewritten. Ruff reports no undefined names or behavior-changing builtin shadowing; the two unused locals were reviewed and do not alter behavior. | Preserve history. Defer non-behavioral lint cleanup; no `ruff format` or automatic fixes were run. | S |
 | AUD-14 (FIXED: `test_live_paths_reject_control_characters`, `test_live_directory_rejects_control_characters`, `test_tailer_error_escapes_control_characters_in_display_path`) | LOW | Log forging | `live/tailer.py:19-43`, `155-170`, `215-236`; `tests/test_batch2_hardening.py` | Configure a watched file or live directory containing CR, LF, tab, or DEL; tests verify validation fails. A direct oversized-line error test verifies the displayed path uses escaped representation. | A user able to configure watched paths and influence files in the live directory could previously forge apparent log records in application stdout. | Fixed by rejecting Unicode control characters in the live root and file paths, and escaping display-path values in errors. | S |
 | AUD-15 (FIXED: `test_large_pagination_cursors_return_422`) | LOW | Query validation / error handling | `app.py:596-600` (offset has only `ge=0`); `app.py:638-644` (feed cursor has only `ge=0`); `database/store.py:880`, `1115` | As an authenticated caller, request `/api/analysis?offset=9223372036854775808` or `/api/live/feed?since=9223372036854775808`. Direct calls to the corresponding store methods reproduced `OverflowError: Python int too large to convert to SQLite INTEGER`. | An authenticated client can provoke a 500 on paging endpoints with an integer outside SQLite's signed 64-bit range. No stack trace was returned by the API error handler, but the request is not rejected as a validation error. | Add an upper bound no greater than SQLite's signed 64-bit integer maximum for cursor/offset parameters. | S |
 
@@ -52,17 +53,17 @@ production environment.
 
 | Tool / command | Result | Could not run / interpretation |
 |---|---|---|
-| `pytest -q -W error` | Failed before tests ran during test-client setup. | Starlette emitted `StarletteDeprecationWarning`: “Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.” With warnings promoted to errors, collection/import stops. |
-| `pytest -q` | 418 passed, 1 warning. The warning is the same Starlette/httpx deprecation above. | No test failure. |
-| `pytest -q` in `/tmp/secvanta-audit-venv` without scikit-learn | 412 passed, 6 skipped, 1 warning. | Six sklearn-specific tests skip; the pure-Python fallback path is exercised. |
-| `ruff check .` | 137 diagnostics. | No auto-fixes run. |
+| `pytest -q -W error` | Starlette/httpx warning is gone after declaring `httpx2`; 12 tests fail and 446 pass because of unclosed-resource warnings (details below). | Existing SQLite/file/upload test-path `ResourceWarning`s are escalated by pytest; they were not chased in this batch. |
+| `pytest -q` in the clean ML environment | 458 passed. No warning summary. | — |
+| `pytest -q` in the clean environment without scikit-learn | 452 passed, 6 skipped. | Six sklearn-specific tests skip; the pure-Python fallback path is exercised. |
+| `ruff check .` | 143 diagnostics across 17 rule codes. | No real undefined-name or behavior-changing builtin-shadowing issue was found. All remaining diagnostics are listed as DEFERRED (style/non-behavioral) below. |
 | `ruff format --check .` | Failed: 44 files would be reformatted; 14 were already formatted. | No formatting changes run. Flake8 was not run because Ruff was available. |
 | `bandit -r . -x tests` | 1,112 issue records, including 1,043 B101 assert findings under tests; `-x tests` did not exclude all test paths. | Re-run with explicit test globs produced 31 production-path records and no confirmed vulnerability. B310 mostly flags fixed HTTPS provider URLs; B104 flags intentional bind-all defaults; B608 flags reviewed internal SQL construction with parameterized values/controlled identifiers; B311 flags seeded simulator randomness; B105 flags the explicit development-only `admin` value; B404/B603 flag a non-shell simulator subprocess. These are scanner false positives or intentional patterns, not accepted as findings. |
 | `pip-audit -r requirements.txt` | No known vulnerabilities found. | — |
-| `pip-audit -r requirements-ml.txt` (supplemental) | No known vulnerabilities found. | — |
+| `pip-audit -r requirements-ml.txt -r requirements-dev.txt` (supplemental) | No known vulnerabilities found. | — |
 | `mypy app.py ai_engine/anomaly.py live/anomaly.py incidents/service.py database/store.py` | 12 errors in 3 files. | Per request, errors were reported but not chased: missing variable annotations (`store.py:19`, `app.py:54,57`); missing sklearn implementation in the no-sklearn venv (`anomaly.py:194`); missing ReportLab stubs (`app.py:31-33`); and app.py type mismatches at lines 211-213, 222, and 1127. |
-| `cd frontend && npm test -- --run` | 13 test files passed; 48 tests passed. | Vitest/jsdom only; it is not a real-browser console run. |
-| `npm run build` | Production build succeeded. The build was directed to a temporary output directory to avoid changing tracked files. | No browser runtime was launched. |
+| `cd frontend && npm ci && npm test -- --run` | 14 test files passed; 51 tests passed after a clean install. | Vitest/jsdom only; it is not a real-browser console run. |
+| `npm run build` | Production build succeeded from the clean install. | No browser runtime was launched. |
 | `npm audit --omit=dev` | 0 vulnerabilities. | Dev dependencies are excluded as requested. |
 | ESLint | Not configured: no ESLint script/config was found. | Not run. |
 | `docker compose config --quiet` | Succeeded. | — |
@@ -70,6 +71,51 @@ production environment.
 | hadolint | Not installed. | Could not run. |
 | `tools/evaluate_demo.py` (3 runs) | Identical on all three runs: see Claims table. Normal had 0 false ML alerts. | Synthetic evaluation only; it is not an accuracy claim. |
 | `tools/live_smoke.py` (3 runs) | First passed; second and third timed out waiting for a new brute-force feed alert. | Persistent alert state/deduplication makes this tool non-repeatable as implemented; see AUD-11. |
+
+### Batch 3 verification details
+
+The clean ML environment installed `requirements-dev.txt` and
+`requirements-ml.txt`; the clean no-sklearn environment installed only
+`requirements-dev.txt`. Both reported `pip check` with no broken requirements.
+`npm ci` installed from the synchronized lockfile. `httpx2>=2.18.1,<3.0` was
+added alongside the existing `httpx` dependency because tests import `httpx`
+directly; the Starlette deprecation warning no longer appears in the clean
+test-client run.
+
+With `-W error`, pytest still escalates pre-existing resource warnings into
+failures: unclosed SQLite connections collected from store query paths
+(`database/store.py:506`); unclosed buffered files in live-tailer tests
+(`tests/test_live_tailer.py:165,199`); and unclosed multipart
+`SpooledTemporaryFile` objects in upload tests
+(`tests/test_analysis_batches.py`, `tests/test_apache_ingestion.py`, and
+`tests/test_ssh_ingestion.py`); the structured SQL Server detection test also
+fails on an unclosed database warning. Pytest reports these as
+`PytestUnraisableExceptionWarning`. The normal clean full suite passes; these
+unrelated existing warning paths were not modified.
+
+`ruff check .` reported the following 143 diagnostics. No `ruff format` or
+automatic fix was run; all remaining findings are DEFERRED (style or
+non-behavioral):
+
+| Rule | Count | Status |
+|---|---:|---|
+| UP017 | 63 | DEFERRED (style) |
+| I001 | 31 | DEFERRED (style) |
+| F401 | 7 | DEFERRED (style) |
+| SIM117 | 6 | DEFERRED (style) |
+| PLW1510 | 6 | DEFERRED (style) |
+| TRY004 | 6 | DEFERRED (style) |
+| FLY002 | 6 | DEFERRED (style) |
+| SIM102 | 3 | DEFERRED (style) |
+| FURB162 | 3 | DEFERRED (style) |
+| BLE001 | 2 | DEFERRED (style) |
+| PLR0402 | 2 | DEFERRED (style) |
+| UP041 | 2 | DEFERRED (style) |
+| F841 | 2 | DEFERRED (style; inspected unused locals do not change behavior) |
+| UP035 | 1 | DEFERRED (style) |
+| B008 | 1 | DEFERRED (style) |
+| ISC004 | 1 | DEFERRED (style) |
+| SIM118 | 1 | DEFERRED (style) |
 
 Bandit's full-tree output should not be read as 1,112 exploitable defects. The
 test asserts account for most findings. In production paths the notable classes
@@ -426,8 +472,8 @@ behavior is not independently asserted.
 - Hadolint was unavailable; ESLint was not configured; the provider opt-in
   script was intentionally not run.
 
-Tool results: backend 418 passed (no-sklearn 412 passed/6 skipped); frontend 48 passed/build succeeded; audits found no known dependency vulnerabilities; Docker config/build succeeded.
-Finding counts: 0 CRITICAL, 1 HIGH, 7 MEDIUM, 7 LOW, 0 INFO.
-Items needing your decision: database retention/cleanup policy; accepted size and handling for oversized live lines; whether manual AI/intel operations should have separate quotas.
-Could not verify (1/2): browser-console behavior, visual screenshots, real provider responses/keys, production proxy scheme behavior.
-Could not verify (2/2): DST fuzzing, crash consistency under injected failure, sustained-load behavior, and arbitrary non-pattern secret formats.
+Tool results: backend 458 passed (no-sklearn 452 passed/6 skipped); frontend 51 passed/build succeeded; pip-audit found no known vulnerabilities; `pytest -q -W error` failed 12 tests on resource warnings.
+Finding counts: 0 CRITICAL, 0 HIGH, 1 MEDIUM, 2 LOW, 0 INFO.
+Items needing your decision: whether opt-in retention should also delete raw `logs` rows, which are outside the enumerated deletion scope.
+Could not verify (1/2): real-browser console behavior/screenshots, live provider responses/keys, and production reverse-proxy scheme behavior.
+Could not verify (2/2): DST fuzzing, injected-crash consistency, sustained-load behavior, and arbitrary non-pattern secret formats.

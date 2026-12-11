@@ -150,6 +150,7 @@ name is absent, including `SENTINEL_DEMO_MODE`. Restart after changing settings.
 | `SECVANTA_USERNAME` | HTTP Basic authentication username | `admin` |
 | `SECVANTA_PASSWORD` | Authentication password; at least 12 characters except for exact `admin` in development | Unset; protected endpoints return 503 |
 | `SECVANTA_SQLITE_FILE` | SQLite database path | `data/sentinel.db` |
+| `SECVANTA_RETENTION_DAYS` | Opt-in cleanup age for live ingestion events, resolved alerts, closed analysis batches, and ML history | `0` (off) |
 | `SECVANTA_LIVE_LOG_DIR` | Existing allowlisted directory for live files | Unset |
 | `SECVANTA_HOST`, `SECVANTA_PORT` | Listener used by `python app.py` | `127.0.0.1`, `8000` |
 | `SECVANTA_RATE_LIMIT`, `SECVANTA_RATE_WINDOW` | Ingestion rate limit and window in seconds | `60`, `60` |
@@ -172,6 +173,12 @@ Compose explicitly passes its configured environment variables to the
 container and overrides the SQLite and live-log paths; adding a variable to
 `.env` alone does not pass an unlisted variable into the container. See
 `config.py` for detection threshold and window settings.
+
+When `SECVANTA_RETENTION_DAYS` is greater than zero, cleanup runs at startup
+and every 24 hours in bounded transactions. It preserves the rolling live
+batch, open incidents, tailer fingerprints, and the newest 20 ML baseline
+buckets per entity. Raw rows in the `logs` table are not currently removed by
+this policy.
 
 ### Security and data handling
 

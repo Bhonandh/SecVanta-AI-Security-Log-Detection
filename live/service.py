@@ -148,6 +148,7 @@ class LiveManager:
             }),
         } for item in files]
         events = await asyncio.to_thread(store.get_live_ingestion_events, 50)
+        storage = await asyncio.to_thread(store.get_retention_status)
         now = time.monotonic()
         rate = 0.0
         if self.running and self._rate_sample:
@@ -156,5 +157,5 @@ class LiveManager:
                 rate = max(0, summary["lines_processed"] - self._rate_sample[1]) / elapsed
         self._rate_sample = (now, summary["lines_processed"])
         return {**summary, "running": self.running, "files": files, "lines_per_second": rate,
-                "lag_bytes": sum(item["lag_bytes"] for item in files),
+                "lag_bytes": sum(item["lag_bytes"] for item in files), "storage": storage,
                 "last_error": self._error, "ingestion_events": events}

@@ -7,10 +7,10 @@ import time
 import uuid
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from threading import Lock, RLock
 
-from config import settings
+from config import get_env, settings
 
 DB_PATH = settings.sqlite_file
 JSON_PATH = settings.data_file
@@ -20,6 +20,13 @@ _initialized_paths = set()
 _transaction = ContextVar('store_transaction', default=None)
 _analysis_window = ContextVar('analysis_window', default=None)
 _analysis_new_events = ContextVar('analysis_new_events', default=None)
+_RETENTION_CHUNK_SIZE = 500
+_RETENTION_BASELINE_KEEP = 20
+_RETENTION_COUNT_TABLES = (
+    'logs', 'alerts', 'incidents', 'analysis_batches', 'analysis_events',
+    'analysis_lines', 'live_ingestion_events', 'ml_baseline_buckets',
+    'ml_pending_events',
+)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -1480,3 +1487,179 @@ def _analysis_dict(row):
     item = dict(row)
     item['result'] = _json(item.pop('result_json'), {})
     return item
+
+
+def retention_days():
+    raw_days = get_env('RETENTION_DAYS', '0')
+    try:
+        days = int(raw_days)
+    except ValueError as exc:
+        raise ValueError('SECVANTA_RETENTION_DAYS must be a non-negative integer') from exc
+    if days < 0:
+        raise ValueError('SECVANTA_RETENTION_DAYS must be a non-negative integer')
+    return days
+
+
+def _delete_retention_chunks(select_sql, select_params, table, column='id',
+                             before_delete=None, chunk_size=_RETENTION_CHUNK_SIZE,
+                             stop_event=None):
+    deleted = chunks = 0
+    while not (stop_event and stop_event.is_set()):
+        with _db() as conn:
+            ids = [row[0] for row in conn.execute(
+                select_sql, (*select_params, chunk_size),
+            ).fetchall()]
+            if not ids:
+                break
+            placeholders = ','.join('?' for _ in ids)
+            if before_delete:
+                before_delete(conn, ids, placeholders)
+            cursor = conn.execute(
+                f'DELETE FROM {table} WHERE {column} IN ({placeholders})', ids,
+            )
+            deleted += cursor.rowcount
+            chunks += 1
+    return deleted, chunks, bool(stop_event and stop_event.is_set())
+
+
+def run_retention(days=None, *, chunk_size=_RETENTION_CHUNK_SIZE, stop_event=None):
+    if days is None:
+        days = retention_days()
+    if not isinstance(days, int) or isinstance(days, bool) or days < 0:
+        raise ValueError('Retention days must be a non-negative integer')
+    if not isinstance(chunk_size, int) or isinstance(chunk_size, bool) or chunk_size < 1:
+        raise ValueError('Retention chunk size must be a positive integer')
+    counts = {
+        'live_ingestion_events': 0, 'resolved_alerts': 0, 'analysis_batches': 0,
+        'ml_entity_scores': 0, 'ml_baseline_buckets': 0, 'ml_rule_windows': 0,
+    }
+    result = {**counts, 'total_deleted': 0, 'chunks': 0, 'cancelled': False}
+    if days == 0:
+        with _db() as conn:
+            last_run = conn.execute(
+                "SELECT value FROM meta WHERE key='retention_last_run_at'",
+            ).fetchone()
+        result['last_run_at'] = last_run['value'] if last_run else None
+        return result
+
+    now = datetime.strptime(now_ts(), '%Y-%m-%d %H:%M:%S').replace(tzinfo=timezone.utc)
+    cutoff = now - timedelta(days=days)
+    cutoff_text = cutoff.strftime('%Y-%m-%d %H:%M:%S')
+    cutoff_epoch = calendar.timegm(cutoff.utctimetuple())
+
+    operations = (
+        (
+            'live_ingestion_events',
+            """SELECT id FROM live_ingestion_events
+               WHERE created_at<? ORDER BY id LIMIT ?""",
+            (cutoff_text,), 'live_ingestion_events',
+        ),
+        (
+            'analysis_batches',
+            """SELECT b.id FROM analysis_batches b
+               WHERE b.status='completed' AND b.created_at<?
+               AND NOT EXISTS (SELECT 1 FROM live_session s WHERE s.batch_id=b.id)
+               ORDER BY b.created_at,b.rowid LIMIT ?""",
+            (cutoff_text,), 'analysis_batches',
+        ),
+        (
+            'resolved_alerts',
+            """SELECT a.id FROM alerts a
+               WHERE a.resolved=1 AND a.timestamp<?
+               AND NOT EXISTS (
+                   SELECT 1 FROM incident_alerts ia JOIN incidents i ON i.id=ia.incident_id
+                   WHERE ia.alert_id=a.id AND i.status NOT IN ('Resolved','False Positive')
+               )
+               ORDER BY a.timestamp,a.id LIMIT ?""",
+            (cutoff_text,), 'alerts',
+        ),
+        (
+            'ml_entity_scores',
+            """SELECT rowid FROM ml_entity_scores
+               WHERE bucket_start<? ORDER BY bucket_start,source,source_ip LIMIT ?""",
+            (cutoff_text,), 'ml_entity_scores', 'rowid',
+        ),
+        (
+            'ml_baseline_buckets',
+            """SELECT b.rowid FROM ml_baseline_buckets b
+               WHERE b.bucket_start<?
+               AND (SELECT COUNT(*) FROM ml_baseline_buckets newer
+                    WHERE newer.source=b.source AND newer.source_ip=b.source_ip
+                    AND newer.bucket_start>b.bucket_start)>=?
+               ORDER BY b.bucket_start,b.source,b.source_ip LIMIT ?""",
+            (cutoff_epoch, _RETENTION_BASELINE_KEEP), 'ml_baseline_buckets', 'rowid',
+        ),
+        (
+            'ml_rule_windows',
+            """SELECT rowid FROM ml_rule_windows
+               WHERE end<? ORDER BY end,source_ip,start LIMIT ?""",
+            (cutoff_epoch,), 'ml_rule_windows', 'rowid',
+        ),
+    )
+    cancelled = False
+    for operation in operations:
+        key, select_sql, params, table, *column = operation
+        before_delete = None
+        if key == 'resolved_alerts':
+            def remove_alert_links(conn, ids, placeholders):
+                conn.execute(
+                    f'DELETE FROM analysis_alerts WHERE alert_id IN ({placeholders})', ids,
+                )
+                conn.execute(
+                    f'DELETE FROM incident_alerts WHERE alert_id IN ({placeholders})', ids,
+                )
+
+            before_delete = remove_alert_links
+        deleted, chunks, cancelled = _delete_retention_chunks(
+            select_sql, params, table, column[0] if column else 'id',
+            before_delete=before_delete, chunk_size=chunk_size, stop_event=stop_event,
+        )
+        counts[key] = deleted
+        result['chunks'] += chunks
+        if cancelled:
+            break
+
+    result.update(counts)
+    result['total_deleted'] = sum(counts.values())
+    result['cancelled'] = cancelled
+    if not cancelled:
+        completed_at = now_ts()
+        with _db() as conn:
+            conn.execute(
+                """INSERT INTO meta(key,value) VALUES('retention_last_run_at',?)
+                   ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                (completed_at,),
+            )
+        result['last_run_at'] = completed_at
+    else:
+        with _db() as conn:
+            last_run = conn.execute(
+                "SELECT value FROM meta WHERE key='retention_last_run_at'",
+            ).fetchone()
+        result['last_run_at'] = last_run['value'] if last_run else None
+    return result
+
+
+def get_retention_status(days=None):
+    if days is None:
+        days = retention_days()
+    with _db() as conn:
+        row_counts = {
+            table: conn.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]
+            for table in _RETENTION_COUNT_TABLES
+        }
+        last_run = conn.execute(
+            "SELECT value FROM meta WHERE key='retention_last_run_at'",
+        ).fetchone()
+    database_size = 0
+    for path in (DB_PATH, f'{DB_PATH}-wal'):
+        try:
+            database_size += os.path.getsize(path)
+        except FileNotFoundError:
+            pass
+    return {
+        'database_size_bytes': database_size,
+        'row_counts': row_counts,
+        'retention_days': days,
+        'last_run_at': last_run['value'] if last_run else None,
+    }
