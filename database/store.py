@@ -252,6 +252,12 @@ def _initialize(conn, db_path):
             conn.execute('ALTER TABLE alerts ADD COLUMN event_timestamp TEXT')
         if 'detection_source' not in alert_columns:
             conn.execute("ALTER TABLE alerts ADD COLUMN detection_source TEXT NOT NULL DEFAULT 'rule' CHECK (detection_source IN ('rule','ml'))")
+        if 'rule_origin' not in alert_columns:
+            conn.execute("ALTER TABLE alerts ADD COLUMN rule_origin TEXT DEFAULT 'builtin'")
+        if 'external_rule_id' not in alert_columns:
+            conn.execute("ALTER TABLE alerts ADD COLUMN external_rule_id TEXT")
+        if 'external_rule_tags' not in alert_columns:
+            conn.execute("ALTER TABLE alerts ADD COLUMN external_rule_tags TEXT")
         conn.execute('CREATE INDEX IF NOT EXISTS ix_alerts_event_time ON alerts(event_timestamp)')
         ml_columns = {row['name'] for row in conn.execute('PRAGMA table_info(ml_baseline_buckets)')}
         if 'paths_json' not in ml_columns:
@@ -418,6 +424,10 @@ def _log_dict(row):
 def _alert_dict(row):
     item = dict(row)
     item['resolved'] = bool(item['resolved'])
+    if item.get('external_rule_tags') is not None:
+        item['external_rule_tags'] = json.loads(item['external_rule_tags'])
+        if not isinstance(item['external_rule_tags'], list):
+            raise ValueError('Invalid stored external rule tags')
     for key in ('evidence', 'affected_ips', 'affected_users', 'affected_paths',
                 'affected_hosts', 'affected_domains', 'remediation'):
         item[key] = _json(item.pop(f'{key}_json'), [])
@@ -671,7 +681,8 @@ def get_live_series():
 def add_alert(alert_type, severity, source_ip, description, mitre_id, mitre_technique,
               tactic='', evidence=None, affected_ips=None, affected_users=None,
               affected_paths=None, confidence='MEDIUM', remediation=None, fingerprint='', event_timestamp=None,
-              affected_hosts=None, affected_domains=None, detection_source='rule'):
+              affected_hosts=None, affected_domains=None, detection_source='rule',
+              rule_origin='builtin', external_rule_id=None, external_rule_tags=None):
     if detection_source not in ('rule', 'ml'):
         raise ValueError('Unknown detection source')
     if detection_source == 'ml' and (
@@ -679,19 +690,36 @@ def add_alert(alert_type, severity, source_ip, description, mitre_id, mitre_tech
         or mitre_id or mitre_technique or tactic
     ):
         raise ValueError('ML alerts must be unmapped and no higher than MEDIUM')
+    if rule_origin not in ('builtin', 'sigma'):
+        raise ValueError('Unknown rule origin')
+    if rule_origin == 'sigma' and (detection_source != 'rule' or not external_rule_id):
+        raise ValueError('Sigma alerts require a rule source and external rule ID')
+    if rule_origin == 'sigma' and (mitre_id or mitre_technique or tactic):
+        raise ValueError('Sigma rule tags are not verified MITRE mappings')
+    if rule_origin != 'sigma' and (external_rule_id is not None or external_rule_tags is not None):
+        raise ValueError('External rule metadata requires a Sigma rule origin')
+    if rule_origin == 'sigma' and (
+        not isinstance(external_rule_id, str) or len(external_rule_id) > 128
+        or not isinstance(external_rule_tags, list) or len(external_rule_tags) > 64
+        or any(not isinstance(tag, str) or not tag.startswith('attack.') or len(tag) > 128
+               for tag in external_rule_tags)
+    ):
+        raise ValueError('Invalid Sigma rule metadata')
     values = (now_ts(), alert_type, severity, source_ip, description, mitre_id,
               mitre_technique, tactic, 0, json.dumps(evidence or []),
               json.dumps(affected_ips or []), json.dumps(affected_users or []),
               json.dumps(affected_paths or []), json.dumps(affected_hosts or []),
               json.dumps(affected_domains or []), confidence, json.dumps(remediation or []), fingerprint, event_timestamp,
-              detection_source)
+              detection_source, rule_origin, external_rule_id,
+              json.dumps(external_rule_tags) if external_rule_tags is not None else None)
     with _db() as conn:
         try:
             cursor = conn.execute("""INSERT INTO alerts
                 (timestamp,alert_type,severity,source_ip,description,mitre_id,mitre_technique,tactic,resolved,
                  evidence_json,affected_ips_json,affected_users_json,affected_paths_json,affected_hosts_json,affected_domains_json,
-                 confidence,remediation_json,fingerprint,event_timestamp,detection_source)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", values)
+                 confidence,remediation_json,fingerprint,event_timestamp,detection_source,
+                 rule_origin,external_rule_id,external_rule_tags)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", values)
             row = conn.execute('SELECT * FROM alerts WHERE id=?', (cursor.lastrowid,)).fetchone()
         except sqlite3.IntegrityError:
             if not fingerprint:

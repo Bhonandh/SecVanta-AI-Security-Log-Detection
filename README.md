@@ -88,6 +88,9 @@ Open [http://127.0.0.1:8000](http://127.0.0.1:8000) and sign in with
 paste or upload logs, or **Live Monitoring** to follow configured files.
 The application serves the built frontend; rebuild it after frontend changes.
 
+PyYAML is a runtime dependency for Sigma support under development. The
+Sigma rule loader is not yet connected to live monitoring or the API.
+
 For isolated local development only, `admin` is accepted when the environment
 is explicitly set to `development`:
 
