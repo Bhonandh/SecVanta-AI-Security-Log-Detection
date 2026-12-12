@@ -7,6 +7,7 @@ import LiveIncidentDetail from './live/IncidentDetail.jsx';
 import { FindingRow, IncidentCard } from './FeedCards.jsx';
 import { logSources } from './logSources.js';
 import { alertLabel } from './alertLabels.js';
+import Icon from './Icons.jsx';
 
 const API = '/api';
 const statuses = ['New', 'Open', 'Investigating', 'Resolved', 'False Positive'];
@@ -224,7 +225,7 @@ function App() {
     <div className="app-shell" hidden={mode !== 'manual'}>
     <aside className="sidebar">
       <div className="brand"><div className="brand-mark">V</div><div><b>SecVanta</b><small>DETECT. ANALYZE. RESPOND.</small></div></div>
-      <div className="nav-label">WORKSPACE</div><a className="nav-item active" href="#overview">◈ <span>Overview</span></a><a className="nav-item" href="#analysis-workspace">⌕ <span>Log analysis</span></a><a className="nav-item" href="#events">⌁ <span>Event stream</span></a><a className="nav-item" href="#findings">◇ <span>Findings</span></a><a className="nav-item" href="#incidents">▣ <span>Incidents</span></a>
+      <div className="nav-label">WORKSPACE</div><a className="nav-item active" href="#overview"><Icon name="overview" /> <span>Overview</span></a><a className="nav-item" href="#analysis-workspace"><Icon name="analysis" /> <span>Log analysis</span></a><a className="nav-item" href="#events"><Icon name="activity" /> <span>Event stream</span></a><a className="nav-item" href="#findings"><Icon name="findings" /> <span>Findings</span></a><a className="nav-item" href="#incidents"><Icon name="incidents" /> <span>Incidents</span></a>
       <div className="sidebar-bottom"><span className="status-dot"/> API connected <button onClick={() => { setCredentials(null); setEventCounts(null); }}>Sign out</button></div>
     </aside>
     <main className="main-content">
@@ -232,15 +233,15 @@ function App() {
         <button type="button" aria-pressed={mode === 'manual'} onClick={() => setMode('manual')}>Manual Analysis</button>
         <button type="button" aria-pressed={mode === 'live'} onClick={() => setMode('live')}>Live Monitoring</button>
       </div>
-      <header className="topbar"><div><p className="eyebrow">DEFENSIVE MONITORING</p><h1>Security overview</h1></div><div className="top-actions"><button className="button secondary" onClick={loadDemo}>Load demo data</button><button className="button" onClick={() => refresh()}>↻ Refresh</button></div></header>
+      <header className="topbar"><div><p className="eyebrow">DEFENSIVE MONITORING</p><h1>Security overview</h1></div><div className="top-actions"><button className="button secondary" onClick={loadDemo}>Load demo data</button><button className="button" onClick={() => refresh()}><Icon name="refresh" /> Refresh</button></div></header>
       {error && <div className="error-box banner">{error}<button onClick={() => setError('')}>×</button></div>}
       {notice && <div className="notice-box">{notice}<button onClick={() => setNotice('')}>×</button></div>}
 
       <section id="overview" className="metric-grid">
-        <Metric label="Total events" value={stats?.total_logs ?? '—'} icon="⌁" tone="blue" detail="Persisted log records" onClick={() => setKpiDialog('events')} />
-        <Metric label="Active findings" value={stats?.total_alerts ?? '—'} icon="◇" tone="amber" detail="Unresolved detections" onClick={() => setKpiDialog('findings')} />
-        <Metric label="Critical findings" value={stats?.critical_alerts ?? '—'} icon="!" tone="red" detail="Immediate analyst review" onClick={() => setKpiDialog('critical')} />
-        <Metric label="Open incidents" value={stats?.open_incidents ?? '—'} icon="▣" tone="violet" detail="Correlated investigations" onClick={() => setKpiDialog('incidents')} />
+        <Metric label="Total events" value={stats?.total_logs ?? '—'} icon="activity" tone="blue" detail="Persisted log records" onClick={() => setKpiDialog('events')} />
+        <Metric label="Active findings" value={stats?.total_alerts ?? '—'} icon="findings" tone="amber" detail="Unresolved detections" onClick={() => setKpiDialog('findings')} />
+        <Metric label="Critical findings" value={stats?.critical_alerts ?? '—'} icon="critical" tone="red" detail="Immediate analyst review" onClick={() => setKpiDialog('critical')} />
+        <Metric label="Open incidents" value={stats?.open_incidents ?? '—'} icon="incidents" tone="violet" detail="Correlated investigations" onClick={() => setKpiDialog('incidents')} />
       </section>
 
       <section className="grid-two">
@@ -294,9 +295,9 @@ function App() {
 }
 
 function Metric({ label, value, icon, tone, detail, onClick }) {
-  return <button type="button" className="metric-card" onClick={onClick} aria-label={`${label}: ${value}. View records`}><div className={`metric-icon ${tone}`}>{icon}</div><div><span>{label}</span><strong>{value}</strong><small>{detail}</small></div></button>;
+  return <button type="button" className="metric-card" onClick={onClick} aria-label={`${label}: ${value}. View records`}><div className={`metric-icon ${tone}`}><Icon name={icon} /></div><div><span>{label}</span><strong>{value}</strong><small>{detail}</small></div></button>;
 }
-function Empty({ text }) { return <div className="empty-state"><span>◇</span><p>{text}</p></div>; }
+function Empty({ text }) { return <div className="empty-state"><span><Icon name="search" /></span><p>{text}</p></div>; }
 function IncidentDrawer({ incident, analysis, onClose, onStatus, onSeverity, onNote, onAnalyze, onReport }) {
   return <div className="drawer-backdrop" onClick={onClose}><aside className="drawer" onClick={event => event.stopPropagation()}><header className="drawer-header"><div><p className="eyebrow">INCIDENT DETAILS</p><h2>{incident.title}</h2><small>{incident.id}</small></div><button className="icon-button" onClick={onClose} aria-label="Close incident">×</button></header>
     <div className="drawer-scroll"><div className="risk-banner"><span>DETERMINISTIC RISK</span><b>{incident.risk_score}<small>/100</small></b><div>{Object.entries(incident.risk_factors || {}).filter(([key]) => key !== 'formula').map(([key, value]) => `${key.replaceAll('_', ' ')}: ${value}`).join(' · ')}</div></div>

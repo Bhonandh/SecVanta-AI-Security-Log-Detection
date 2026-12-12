@@ -3,7 +3,7 @@
 .analysis-main, .analysis-form label { min-width: 0; }
 .analysis-form input, .analysis-form select, .analysis-form textarea { max-width: 100%; }
 .analysis-history { border-right: 1px solid #263349; padding-right: 16px; max-height: 700px; overflow-y: auto; }
-.analysis-history h3 { margin: 0 0 10px; font: 700 12px/1.4 Manrope, sans-serif; }
+.analysis-history h3 { margin: 0 0 10px; font: 700 var(--text-12)/1.4 var(--font-sans); }
 .analysis-results h3 { margin: 0 0 12px; }
 .analysis-history-item { border: 1px solid #263349; border-radius: 8px; margin-bottom: 8px; padding: 10px; }
 .analysis-history-item.selected { border-color: #45a5e8; }
@@ -34,7 +34,7 @@
 .analysis-report-dialog { width: min(1120px, 100%); max-height: 94vh; display: flex; flex-direction: column; background: #0f1722; border: 1px solid #34445a; border-radius: 14px; box-shadow: 0 25px 90px #000b; }
 .analysis-report-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 14px 18px; border-bottom: 1px solid #263349; }
 .analysis-report-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; }
-.analysis-report-actions h2 { margin: 0 8px 0 0; font: 700 16px Manrope, sans-serif; overflow-wrap: anywhere; }
+.analysis-report-actions h2 { margin: 0 8px 0 0; font: 700 var(--text-16) var(--font-sans); overflow-wrap: anywhere; }
 .analysis-report-scroll { overflow: auto; padding: 0 20px; }
 .analysis-report-scroll .analysis-results { margin-top: 16px; }
 .analysis-report-footer { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; padding: 12px 18px; border-top: 1px solid #263349; }

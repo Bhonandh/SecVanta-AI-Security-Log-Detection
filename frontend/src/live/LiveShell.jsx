@@ -1,14 +1,15 @@
 import { useEffect, useState } from 'react';
+import Icon from '../Icons.jsx';
 import './tokens.css';
 
 const VIEWS = [
-  { id: 'live-overview', label: 'Overview', icon: '◈' },
-  { id: 'live-feed', label: 'Live Feed', icon: '⌁' },
-  { id: 'live-incidents', label: 'Incidents', icon: '▣' },
-  { id: 'live-sources', label: 'Sources', icon: '▤' },
-  { id: 'live-entities', label: 'Top Entities', icon: '◎' },
-  { id: 'live-ai', label: 'AI & Anomalies', icon: '✳' },
-  { id: 'live-settings', label: 'Settings', icon: '⚙' },
+  { id: 'live-overview', label: 'Overview', icon: 'overview' },
+  { id: 'live-feed', label: 'Live Feed', icon: 'activity' },
+  { id: 'live-incidents', label: 'Incidents', icon: 'incidents' },
+  { id: 'live-sources', label: 'Sources', icon: 'sources' },
+  { id: 'live-entities', label: 'Top Entities', icon: 'entities' },
+  { id: 'live-ai', label: 'AI & Anomalies', icon: 'anomalies' },
+  { id: 'live-settings', label: 'Settings', icon: 'settings' },
 ];
 
 function isView(value) {
@@ -91,7 +92,7 @@ export default function LiveShell({
                 aria-current={view === item.id ? 'page' : undefined}
                 onClick={() => setView(item.id)}
               >
-                <span className="live-nav-icon" aria-hidden="true">{item.icon}</span>
+                <span className="live-nav-icon"><Icon name={item.icon} /></span>
                 <span>{item.label}</span>
                 {badge !== null && <span className={`live-nav-badge${item.phase ? ' phase' : ''}`}>{badge}</span>}
               </a>;

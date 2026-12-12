@@ -1,10 +1,10 @@
 .mode-switch{display:inline-flex;gap:3px;padding:4px;margin-bottom:20px;background:#101824;border:1px solid var(--line);border-radius:10px}
-.mode-switch button{border:0;border-radius:7px;background:transparent;color:var(--muted);padding:9px 14px;font-size:12px;font-weight:700}
+.mode-switch button{border:0;border-radius:7px;background:transparent;color:var(--muted);padding:9px 14px;font-size:var(--text-12);font-weight:700}
 .mode-switch button[aria-pressed=true]{background:#1b544a;color:#9cf4e2}
 .live-status{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:14px;padding:18px}
-.live-status small,.live-status b{display:block}.live-status small,.live-files p,.live-incident small{color:var(--muted);font-size:11px}
-.live-status b{margin-top:5px;font-size:14px}.live-files{padding:0 18px 14px}.live-files h3{font-size:12px}
+.live-status small,.live-status b{display:block}.live-status small,.live-files p,.live-incident small{color:var(--muted);font-size:var(--text-11)}
+.live-status b{margin-top:5px;font-size:var(--text-14)}.live-files{padding:0 18px 14px}.live-files h3{font-size:var(--text-12)}
 .live-feed-item{border-bottom:1px solid var(--line);padding-bottom:12px}.live-feed-item .finding-row{border:0}
 .live-incident{display:grid;gap:6px;margin:0 0 0 22px}.live-incident .incident-card{width:100%}
-.live-events{padding:10px 35px;color:var(--muted);font-size:11px;line-height:1.9}.live-gap{margin:12px 18px;color:var(--amber);font-size:12px}
-.live-evidence{margin:8px 0 0 22px;color:var(--muted);font-size:11px}.live-evidence pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0a111a;padding:8px;border-radius:6px;font:10px 'DM Mono',monospace}
+.live-events{padding:10px 35px;color:var(--muted);font-size:var(--text-11);line-height:1.9}.live-gap{margin:12px 18px;color:var(--amber);font-size:var(--text-12)}
+.live-evidence{margin:8px 0 0 22px;color:var(--muted);font-size:var(--text-11)}.live-evidence pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0a111a;padding:8px;border-radius:6px;font:var(--text-11) var(--font-mono)}
