@@ -39,10 +39,12 @@ def test_web_sql_signatures(isolated_store, source, path, expected):
         assert alerts[0]["severity"] == "HIGH"
 
 
-def test_ioc_excludes_documentation_addresses_and_accepts_explicit_indicators(isolated_store):
+def test_ioc_excludes_documentation_addresses_and_accepts_explicit_indicators(isolated_store, monkeypatch):
+    monkeypatch.setattr(engine, "KNOWN_BAD_IPS", frozenset())
     for ip in ("192.0.2.1", "198.51.100.22", "203.0.113.99", "45.33.32.156"):
         store.add_log(ip, "web_request", "-", "success", "GET /")
-    assert {alert["source_ip"] for alert in engine.detect_malware_ioc()} == {"45.33.32.156"}
+    assert engine.detect_malware_ioc() == []
+    assert {alert["source_ip"] for alert in engine.detect_malware_ioc(extra_ips=["45.33.32.156"])} == {"45.33.32.156"}
     assert {alert["source_ip"] for alert in engine.detect_malware_ioc(extra_ips=["192.0.2.1"])} == {"192.0.2.1"}
 
 
@@ -154,7 +156,8 @@ def test_live_smoke_credentials_support_aliases(monkeypatch):
           "SECVANTA_DEMO_MODE": "false", "SENTINEL_PASSWORD": "legacy",
           "SENTINEL_BIND_ADDRESS": "127.0.0.1", "SENTINEL_DEMO_MODE": "true"},
          "modern", "127.0.0.2", "false"),
-        ({"SECVANTA_PASSWORD": "", "SENTINEL_PASSWORD": "legacy"}, "", "0.0.0.0", "false"),
+        ({"SECVANTA_PASSWORD": "", "SENTINEL_PASSWORD": "legacy"}, "", "127.0.0.1", "false"),
+        ({"SECVANTA_PASSWORD": "", "SECVANTA_BIND_ADDRESS": "0.0.0.0"}, "", "0.0.0.0", "false"),
     ],
 )
 def test_compose_environment_compatibility(tmp_path, variables, password, bind, demo):

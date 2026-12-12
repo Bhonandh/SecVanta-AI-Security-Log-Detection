@@ -110,7 +110,13 @@ def test_apache_payload_detectors_attach_evidence_and_remediation(isolated_store
     assert detector() == []
 
 
-def test_apache_sensitive_paths_methods_404_and_abnormal_activity(isolated_store):
+def test_apache_sensitive_paths_methods_404_and_abnormal_activity(isolated_store, monkeypatch):
+    from config import load_settings
+
+    for name in ("SECVANTA_APACHE_REQUEST_THRESHOLD", "SENTINEL_APACHE_REQUEST_THRESHOLD",
+                 "SECVANTA_APACHE_ACTIVITY_WINDOW", "SENTINEL_APACHE_ACTIVITY_WINDOW"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(engine, "settings", load_settings())
     ip = "192.0.2.55"
     for path in ("/.env", "/.git/config", "/wp-admin/"):
         _add_apache(path, ip=ip, status=404)
@@ -118,6 +124,9 @@ def test_apache_sensitive_paths_methods_404_and_abnormal_activity(isolated_store
     for index in range(10):
         _add_apache(f"/missing-{index}", ip="192.0.2.57", status=404)
     for index in range(60):
+        _add_apache(f"/api/{index}", ip="192.0.2.58", status=200)
+    assert not any(alert["alert_type"] == "apache_request_burst" for alert in engine.detect_apache_abnormal_activity())
+    for index in range(60, 300):
         _add_apache(f"/api/{index}", ip="192.0.2.58", status=200)
     for index in range(20):
         _add_apache(f"/error/{index}", ip="192.0.2.59", status=500)

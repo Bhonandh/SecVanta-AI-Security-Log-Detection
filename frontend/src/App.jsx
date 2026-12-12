@@ -8,6 +8,7 @@ import { FindingRow, IncidentCard } from './FeedCards.jsx';
 import { logSources } from './logSources.js';
 import { alertLabel } from './alertLabels.js';
 import Icon from './Icons.jsx';
+import './login.css';
 
 const API = '/api';
 const statuses = ['New', 'Open', 'Investigating', 'Resolved', 'False Positive'];
@@ -218,7 +219,7 @@ function App() {
     <p className="muted">Authenticate with the analyst credentials configured on the server.</p>
     <label>Username<input autoComplete="username" required value={login.username} onChange={e => setLogin({ ...login, username: e.target.value })} /></label>
     <label>Password<input type="password" autoComplete="current-password" required value={login.password} onChange={e => setLogin({ ...login, password: e.target.value })} /></label>
-    {error && <div className="error-box">{error}</div>}<button className="primary wide">Connect securely</button>
+    {error && <div className="error-box">{error}</div>}<button className="button primary wide">Connect securely</button>
   </form></main>;
 
   return <>

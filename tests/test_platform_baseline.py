@@ -67,7 +67,7 @@ def test_each_detection_engine_creates_expected_alert(isolated_store, detector, 
         username = raw_log if event_type == "ssh_login" and raw_log.startswith("user") else "operator"
         store.add_log(source_ip, event_type, username, status, raw_log)
 
-    alerts = detector()
+    alerts = detector(extra_ips=[source_ip]) if detector is engine.detect_malware_ioc else detector()
 
     assert [alert["alert_type"] for alert in alerts] == [expected_type]
     assert alerts[0]["source_ip"] == source_ip

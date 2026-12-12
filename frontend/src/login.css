@@ -1,0 +1,26 @@
+.login-card .button.primary {
+  border-color: #55d6be;
+  color: #07201a;
+  background: #55d6be;
+  font-weight: 700;
+}
+
+.login-card .button.primary:hover:not(:disabled) {
+  filter: brightness(1.08);
+  transform: translateY(-1px);
+}
+
+.login-card .button.primary:focus-visible {
+  outline: 3px solid #d5fff6;
+  outline-offset: 3px;
+}
+
+.login-card .button.primary:disabled {
+  border-color: #47776f;
+  color: #b6d2cc;
+  background: #315d55;
+  cursor: not-allowed;
+  filter: none;
+  opacity: .7;
+  transform: none;
+}
