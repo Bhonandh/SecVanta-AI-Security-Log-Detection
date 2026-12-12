@@ -51,7 +51,8 @@ export default function LiveIncidents({
         ? <LiveSkeleton label="Loading incidents" />
         : incidents.length
           ? <div className="live-incident-grid">{incidents.map(incident =>
-            <IncidentCard key={incident.id} incident={incident} openIncident={onOpenIncident} live />)}</div>
+            <IncidentCard key={incident.id} incident={incident} openIncident={onOpenIncident} live
+              tooltip={`${incidents.filter(item => item.severity === incident.severity).length} ${incident.severity} incidents (${Math.round(incidents.filter(item => item.severity === incident.severity).length / incidents.length * 100)}% of displayed incidents)`} />)}</div>
           : <div className="live-empty">{scope === 'live'
             ? 'No incidents in this live session yet.' : 'No incidents found.'}</div>}
     </section>

@@ -9,7 +9,7 @@ const TITLES = {
   critical: 'Critical findings',
   incidents: 'Open incidents',
 };
-const SEVERITIES = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'];
+const SEVERITIES = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'INFO'];
 const PAGE_SIZE = 25;
 
 function RecordDetails({ record, kind, apiFetch }) {
@@ -18,7 +18,7 @@ function RecordDetails({ record, kind, apiFetch }) {
   const [loading, setLoading] = useState(false);
 
   const loadIncident = async event => {
-    if (kind !== 'incidents' || !event.currentTarget.open || incident || loading) return;
+    if (kind !== 'incidents' || !apiFetch || !event.currentTarget.open || incident || loading) return;
     setLoading(true);
     setError('');
     try {
@@ -69,9 +69,9 @@ function RecordDetails({ record, kind, apiFetch }) {
   </details>;
 }
 
-export default function KpiDialog({ kind, apiFetch, onClose, source }) {
+export default function KpiDialog({ kind, apiFetch, onClose, source, localRecords, minute, initialSeverity = '' }) {
   const [search, setSearch] = useState('');
-  const [filter, setFilter] = useState('');
+  const [filter, setFilter] = useState(initialSeverity);
   const [status, setStatus] = useState('');
   const [page, setPage] = useState(0);
   const [data, setData] = useState(null);
@@ -106,6 +106,7 @@ export default function KpiDialog({ kind, apiFetch, onClose, source }) {
   }, [onClose]);
 
   useEffect(() => {
+    if (localRecords) return;
     const controller = new AbortController();
     const params = new URLSearchParams({ kind, limit: String(PAGE_SIZE), offset: String(page * PAGE_SIZE) });
     if (search.trim()) params.set('search', search.trim());
@@ -121,15 +122,24 @@ export default function KpiDialog({ kind, apiFetch, onClose, source }) {
         if (e.name !== 'AbortError') { setError(e.message); setLoading(false); }
       });
     return () => controller.abort();
-  }, [apiFetch, kind, search, filter, status, page, source]);
+  }, [apiFetch, kind, search, filter, status, page, source, localRecords]);
 
   const changeFilter = setter => event => { setter(event.target.value); setPage(0); };
+  const filteredRecords = localRecords?.filter(record => {
+    const timestamp = (record.event_timestamp || record.timestamp || record.last_seen || '').replace('T', ' ');
+    return (!minute || timestamp.slice(0, 16) === minute.replace('T', ' ').slice(0, 16)) &&
+      (!filter || record.severity === filter) && (!status || record.status === status) &&
+      (!search.trim() || JSON.stringify(record).toLowerCase().includes(search.trim().toLowerCase()));
+  });
+  const displayData = localRecords ? { items: filteredRecords.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE), total: filteredRecords.length } : data;
+  const displayLoading = localRecords ? false : loading;
   return <div className="kpi-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
     <section className="kpi-dialog" role="dialog" aria-modal="true" aria-labelledby="kpi-dialog-title" tabIndex="-1" ref={dialogRef}>
       <header className="kpi-header">
         <div><p className="eyebrow">DASHBOARD RECORDS</p><h2 id="kpi-dialog-title">{source ? source.label : TITLES[kind]}</h2></div>
         <button className="icon-button" onClick={onClose} aria-label="Close dialog">×</button>
       </header>
+      {localRecords && <p className="kpi-local-note">{minute ? `Minute: ${minute}. ` : ''}Showing available Live records{kind === 'findings' ? ' (up to 200 recent alerts)' : ''}.</p>}
       <div className="kpi-toolbar">
         <input aria-label="Search records" placeholder="Search records…" maxLength={200} value={search} onChange={changeFilter(setSearch)} />
         {kind === 'events' && !source && <select aria-label="Filter event source" value={filter} onChange={changeFilter(setFilter)}><option value="">All event types</option>{logSources.map(item => <option value={item.eventType} key={item.id}>{item.label}</option>)}</select>}
@@ -137,14 +147,14 @@ export default function KpiDialog({ kind, apiFetch, onClose, source }) {
         {(kind === 'events' || kind === 'incidents') && <select aria-label="Filter status" value={status} onChange={changeFilter(setStatus)}><option value="">All statuses</option>{(kind === 'events' ? ['success', 'failed', 'unknown'] : ['New', 'Open', 'Investigating']).map(value => <option key={value}>{value}</option>)}</select>}
       </div>
       <div className="kpi-content" aria-live="polite">
-        {loading ? <p className="kpi-message">Loading records…</p> : error ? <p className="error-box" role="alert">{error}</p>
-          : data?.items.length ? <><div className="kpi-columns"><span>NAME / TYPE</span><span>TIMESTAMP</span><span>SEVERITY / STATUS</span><span>SOURCE IP</span></div>{data.items.map(record => <RecordDetails key={record.id} record={record} kind={kind} apiFetch={apiFetch} />)}</>
+        {displayLoading ? <p className="kpi-message">Loading records…</p> : error ? <p className="error-box" role="alert">{error}</p>
+          : displayData?.items.length ? <><div className="kpi-columns"><span>NAME / TYPE</span><span>TIMESTAMP</span><span>SEVERITY / STATUS</span><span>SOURCE IP</span></div>{displayData.items.map(record => <RecordDetails key={record.id} record={record} kind={kind} apiFetch={apiFetch} />)}</>
             : <p className="kpi-message">No records match these filters.</p>}
       </div>
       <footer className="kpi-footer">
-        <span>{data ? `${data.total} matching records` : '—'}</span>
-        <div><button className="button secondary" onClick={() => setPage(page - 1)} disabled={loading || page === 0}>Previous</button>
-          <span>Page {page + 1}</span><button className="button secondary" onClick={() => setPage(page + 1)} disabled={loading || !data || (page + 1) * PAGE_SIZE >= data.total}>Next</button></div>
+        <span>{displayData ? `${displayData.total} matching records` : '—'}</span>
+        <div><button className="button secondary" onClick={() => setPage(page - 1)} disabled={displayLoading || page === 0}>Previous</button>
+          <span>Page {page + 1}</span><button className="button secondary" onClick={() => setPage(page + 1)} disabled={displayLoading || !displayData || (page + 1) * PAGE_SIZE >= displayData.total}>Next</button></div>
       </footer>
     </section>
   </div>;

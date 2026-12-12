@@ -1,3 +1,5 @@
+import { useEffect, useRef, useState } from 'react';
+import KpiDialog from '../KpiDialog.jsx';
 import { EventRateChart, Sparkline } from './charts.jsx';
 import { SEVERITIES, SEVERITY_GLYPHS } from './SeverityBadge.jsx';
 import { alertLabel } from '../alertLabels.js';
@@ -42,17 +44,62 @@ function recentAlerts(items, anchor) {
   });
 }
 
-function MetricTile({ label, value, detail, values, change, tone }) {
-  return <article className={`live-metric ${tone || ''}`}>
-    <div><span className="live-metric-label">{label}</span><strong>{value}</strong><small>{detail}</small></div>
+function MetricTile({ label, value, detail, values, minutes, change, tone, onSelectMinute, onOpen }) {
+  const [display, setDisplay] = useState(value);
+  const [rising, setRising] = useState(false);
+  const previous = useRef(value);
+  const pointerFrame = useRef(null);
+  const pointer = useRef(null);
+  useEffect(() => () => cancelAnimationFrame(pointerFrame.current), []);
+  useEffect(() => {
+    const oldValue = previous.current;
+    previous.current = value;
+    const start = Number.parseFloat(oldValue);
+    const end = Number.parseFloat(value);
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start === end || reduced) {
+      setDisplay(value);
+      return;
+    }
+    if (label === 'Alerts' && end > start) setRising(true);
+    const suffix = String(value).replace(/^-?\d+(?:\.\d+)?/, '');
+    const decimals = String(value).match(/\.(\d+)/)?.[1].length || 0;
+    let frame;
+    let started;
+    const tick = time => {
+      started ??= time;
+      const progress = Math.min(1, (time - started) / 400);
+      setDisplay(`${(start + (end - start) * progress).toFixed(decimals)}${suffix}`);
+      if (progress < 1) frame = requestAnimationFrame(tick);
+      else { setDisplay(value); setRising(false); }
+    };
+    frame = requestAnimationFrame(tick);
+    return () => { cancelAnimationFrame(frame); setRising(false); };
+  }, [value, label]);
+  const glow = event => {
+    const element = event.currentTarget;
+    const { clientX, clientY } = event;
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+    pointer.current = { clientX, clientY };
+    if (pointerFrame.current !== null) return;
+    pointerFrame.current = requestAnimationFrame(() => {
+      pointerFrame.current = null;
+      const bounds = element.getBoundingClientRect();
+      element.style.setProperty('--mx', `${pointer.current.clientX - bounds.left}px`);
+      element.style.setProperty('--my', `${pointer.current.clientY - bounds.top}px`);
+    });
+  };
+  return <article className={`live-metric ${tone || ''}${rising ? ' live-metric-rising' : ''}`} onPointerMove={glow}>
+    <div><span className="live-metric-label">{label}</span><strong>{display}</strong><small>{detail}</small>
+      {onOpen && <button type="button" className="live-metric-open" onClick={onOpen} aria-label={`Open ${label.toLowerCase()}`}>View</button>}</div>
     <div className="live-metric-trend">
-      <Sparkline values={values} label={`${label} recent trend`} />
+      <Sparkline values={values} minutes={minutes} onSelectMinute={onSelectMinute} label={`${label} recent trend`} />
       <span>{change}</span>
     </div>
   </article>;
 }
 
-function SeverityPanel({ alerts, breakdown }) {
+function SeverityPanel({ alerts, breakdown, onSelect }) {
   const counts = breakdown?.severity || Object.fromEntries(SEVERITIES.map(severity => [
     severity,
     alerts.filter(item => item.alert.severity === severity).length,
@@ -65,11 +112,14 @@ function SeverityPanel({ alerts, breakdown }) {
     <header className="live-panel-heading"><div><p>DETECTION BREAKDOWN</p><h2 id="severity-title">Alerts by severity</h2></div>
       <span>{rule} rule alerts · 60 min</span></header>
     <div className="live-severity-stack" aria-label={`${total} alerts by severity`}>
-      {SEVERITIES.map(severity => (counts[severity] || 0) > 0 && <span
+      {SEVERITIES.map(severity => (counts[severity] || 0) > 0 && <button type="button"
         key={severity}
-        className={`severity-${severity.toLowerCase()}`}
+        className={`severity-${severity.toLowerCase()} live-tooltip-target`}
         style={{ width: `${counts[severity] / Math.max(1, total) * 100}%` }}
-        title={`${severity}: ${counts[severity]}`}
+        title={`${severity}: ${counts[severity]} (${Math.round(counts[severity] / total * 100)}%)`}
+        data-tooltip={`${severity}: ${counts[severity]} (${Math.round(counts[severity] / total * 100)}%)`}
+        aria-label={`${severity}: ${counts[severity]} alerts, ${Math.round(counts[severity] / total * 100)}%`}
+        onClick={() => onSelect(severity)}
       />)}
     </div>
     <ul className="live-severity-list">
@@ -102,12 +152,15 @@ function TacticStrip({ alerts, breakdown, onFilter }) {
     <div className="live-tactic-grid">
       {TACTICS.map(tactic => {
         const count = counts.get(tactic.toLowerCase()) || 0;
+        const total = [...counts.values()].reduce((accumulator, value) => accumulator + value, 0);
         return <button
           type="button"
           key={tactic}
-          className={`live-tactic${count ? '' : ' empty'}`}
-          style={{ '--tactic-intensity': count / max }}
+          className={`live-tactic live-tooltip-target${count ? '' : ' empty'}`}
+          style={{ '--tactic-intensity': count / max * 0.25 }}
           onClick={() => onFilter(tactic)}
+          title={`${count} alerts (${total ? Math.round(count / total * 100) : 0}%)`}
+          data-tooltip={`${count} alerts (${total ? Math.round(count / total * 100) : 0}%)`}
           aria-label={`Filter Live Feed by ${tactic}: ${count} alerts`}
         >
           <span>{tactic}</span><strong>{count}</strong>
@@ -151,6 +204,7 @@ export default function Overview({
   mlStatus,
   aiStatus,
 }) {
+  const [dialog, setDialog] = useState(null);
   const points = series?.points || [];
   const recent = recentAlerts(items, series?.anchor);
   const alertValues = points.map(point => point.alerts);
@@ -193,6 +247,8 @@ export default function Overview({
   const topIps = entities?.ips || [];
   const maxIpCount = Math.max(1, ...topIps.map(item => item.count));
   const rateLive = Boolean(status?.running && linesPerSecond > 0);
+  const minutes = points.map(point => point.minute);
+  const selectMinute = minute => setDialog({ kind: 'findings', minute });
 
   return <div className="live-overview">
     <header className="live-page-header">
@@ -213,14 +269,14 @@ export default function Overview({
 
     <section className="live-metric-grid" aria-label="Live metrics">
       <MetricTile label="Alerts" value={points.length ? sum(alertValues) : '—'} detail="Last 60 minutes"
-        values={alertValues} change={compareWindows(alertValues)} />
+        values={alertValues} minutes={minutes} onSelectMinute={selectMinute} onOpen={() => setDialog({ kind: 'findings' })} change={compareWindows(alertValues)} />
       <MetricTile label="Open incidents" value={loading ? '—' : openIncidents.length}
         detail={`Critical ${severitySplit.CRITICAL} · High ${severitySplit.HIGH} · Medium ${severitySplit.MEDIUM} · Low ${severitySplit.LOW}`}
-        values={incidentValues} change="Current open cases" tone="violet" />
+        values={incidentValues} minutes={minutes} onSelectMinute={selectMinute} onOpen={() => setDialog({ kind: 'incidents' })} change="Current open cases" tone="violet" />
       <MetricTile label="Lines per second" value={status ? linesPerSecond.toFixed(1) : '—'}
-        detail="Current ingestion rate" values={lineValues} change={compareWindows(lineValues)} tone="teal" />
+        detail="Current ingestion rate" values={lineValues} minutes={minutes} onSelectMinute={selectMinute} change={compareWindows(lineValues)} tone="teal" />
       <MetricTile label="Ingestion lag" value={status ? `${lag} B` : '—'}
-        detail={lagHealth} values={lagValues} change="Observed this session"
+        detail={lagHealth} values={lagValues} minutes={observations.map(item => new Date(item.at).toISOString().slice(0, 16).replace('T', ' '))} onSelectMinute={selectMinute} change="Observed this session"
         tone={healthy ? 'teal' : 'amber'} />
     </section>
 
@@ -236,9 +292,9 @@ export default function Overview({
     <div className="live-overview-grid">
       <section className="live-panel live-chart-panel" aria-labelledby="event-rate-title">
         <header className="live-panel-heading"><div><p>TELEMETRY</p><h2 id="event-rate-title">Event rate</h2></div><span>Last 60 minutes</span></header>
-        <EventRateChart points={points} />
+        <EventRateChart points={points} items={items} onSelectMinute={selectMinute} />
       </section>
-      <SeverityPanel alerts={recent} breakdown={series?.breakdown} />
+      <SeverityPanel alerts={recent} breakdown={series?.breakdown} onSelect={severity => setDialog({ kind: 'findings', severity })} />
     </div>
 
     <TacticStrip alerts={recent} breakdown={series?.breakdown} onFilter={tacticsHandler} />
@@ -263,13 +319,16 @@ export default function Overview({
           </div>
         </header>
         {topIps.length ? <div className="live-entity-list">
-          {topIps.slice(0, 5).map(entity => <div className="live-entity-row" key={entity.value}>
+          {topIps.slice(0, 5).map(entity => <button type="button" className="live-entity-row live-tooltip-target" key={entity.value}
+            title={`${entity.count} events (${Math.round(entity.count / Math.max(1, sum(topIps.map(item => item.count))) * 100)}% of listed IP events)`}
+            data-tooltip={`${entity.count} events (${Math.round(entity.count / Math.max(1, sum(topIps.map(item => item.count))) * 100)}% of listed IP events)`}
+            onClick={() => { try { window.localStorage.setItem('secvanta-live-ip-filter', entity.value); } catch {} onNavigateFeed(); }}>
             <span className="live-entity-value">{entity.value}</span>
             <span className="live-entity-track" aria-label={`${entity.count} observed events`}>
               <i style={{ width: `${entity.count / maxIpCount * 100}%` }} />
             </span>
             <b>{entity.count}</b>
-          </div>)}
+          </button>)}
           {!!entities?.users?.length && <div className="live-user-chips">
             <h3>Busiest users</h3>{entities.users.slice(0, 5).map(user =>
               <span className="live-user-chip" key={user.value}>{user.value} <b>{user.count}</b></span>)}
@@ -278,5 +337,8 @@ export default function Overview({
         <p className="live-data-note">Bars show observed event volume, not threat risk.</p>
       </section>
     </div>
+    {dialog && <KpiDialog key={`${dialog.kind}-${dialog.minute || ''}-${dialog.severity || ''}`} kind={dialog.kind}
+      localRecords={dialog.kind === 'findings' ? items.map(item => item.alert) : incidents} minute={dialog.minute}
+      initialSeverity={dialog.severity} onClose={() => setDialog(null)} />}
   </div>;
 }

@@ -2223,3 +2223,191 @@
 .live-feature-bars i.baseline {
   background: #93A0B8;
 }
+
+.live-app .live-chart-interactive,
+.live-app .live-interactive-spark,
+.live-app .live-tooltip-target {
+  position: relative;
+}
+
+.live-app .live-chart-interactive svg,
+.live-app .live-interactive-spark svg {
+  cursor: crosshair;
+  touch-action: manipulation;
+}
+
+.live-app .live-chart-interactive svg:focus-visible,
+.live-app .live-interactive-spark svg:focus-visible {
+  outline: 2px solid #2dd4bf;
+  outline-offset: 3px;
+}
+
+.live-app .live-chart-crosshair {
+  stroke: #e6eaf2;
+  stroke-width: 1;
+  stroke-dasharray: 4 4;
+  vector-effect: non-scaling-stroke;
+}
+
+.live-app .live-chart-dot {
+  fill: #2dd4bf;
+  stroke: #0b0f17;
+  stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
+}
+
+.live-app .live-chart-tooltip,
+.live-app .live-tooltip-target::after {
+  position: absolute;
+  z-index: 8;
+  bottom: calc(100% + 6px);
+  left: 0;
+  width: max-content;
+  max-width: min(250px, 85vw);
+  padding: 6px 8px;
+  border: 1px solid #607188;
+  border-radius: 4px;
+  color: #fff;
+  background: #0b1019;
+  font-size: var(--text-12);
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+
+.live-app .live-chart-interactive .live-chart-tooltip {
+  bottom: auto;
+  top: 4px;
+  left: 4px;
+}
+
+.live-app .live-tooltip-target::after {
+  content: attr(data-tooltip);
+  display: none;
+}
+
+.live-app .live-tooltip-target:hover::after,
+.live-app .live-tooltip-target:focus-visible::after {
+  display: block;
+}
+
+.live-app .live-visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.live-app .live-sparkline path {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 0;
+  animation: live-draw 400ms ease-out both;
+}
+
+.live-app .live-metric {
+  background-image: radial-gradient(140px circle at var(--mx, 50%) var(--my, 50%), #2dd4bf16, transparent 70%);
+  transition: transform 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.live-app .live-metric:hover,
+.live-app .live-metric:focus-within {
+  transform: translateY(-2px);
+  border-color: #69c8b9;
+  box-shadow: 0 4px 16px #2dd4bf24;
+}
+
+.live-app .live-metric-rising {
+  animation: live-metric-flash 400ms ease-out;
+}
+
+.live-app .live-metric-open {
+  margin-top: 6px;
+  padding: 0;
+  border: 0;
+  color: #8be8d9;
+  background: transparent;
+  font-size: var(--text-11);
+}
+
+.live-app .live-severity-stack {
+  overflow: visible;
+}
+
+.live-app .live-severity-stack button {
+  min-width: 4px;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+}
+
+.live-app .live-severity-stack button:hover,
+.live-app .live-severity-stack button:focus-visible,
+.live-app .live-tactic:hover,
+.live-app .live-tactic:focus-visible,
+.live-app .live-entity-row:hover,
+.live-app .live-entity-row:focus-visible,
+.live-app .live-incident-card:hover,
+.live-app .live-incident-card:focus-visible {
+  filter: brightness(1.18);
+}
+
+.live-app .live-entity-row {
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+}
+
+.live-app .live-feed-row {
+  transition: background-color 160ms ease;
+}
+
+.live-app .live-feed-row:hover,
+.live-app .live-feed-row:focus-within {
+  background: #1b2b3d;
+}
+
+.live-app .live-feed-row.newly-arrived {
+  animation: live-row-enter 250ms ease-out both;
+}
+
+.live-app .live-severity-label {
+  background: transparent;
+}
+
+.live-app .kpi-local-note {
+  margin: 10px 22px 0;
+  color: #c5d3e2;
+  font-size: var(--text-12);
+}
+
+@keyframes live-draw {
+  from { stroke-dashoffset: 1; }
+  to { stroke-dashoffset: 0; }
+}
+
+@keyframes live-metric-flash {
+  50% { border-color: #8be8d9; box-shadow: 0 0 16px #2dd4bf55; }
+}
+
+@keyframes live-row-enter {
+  from { transform: translateY(-5px); background: #285047; }
+  to { transform: translateY(0); background: transparent; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-app .live-sparkline path,
+  .live-app .live-metric-rising,
+  .live-app .live-feed-row.newly-arrived { animation: none; }
+  .live-app .live-metric { background-image: none; transition: none; }
+  .live-app .live-metric:hover,
+  .live-app .live-metric:focus-within { transform: none; }
+  .live-app .live-feed-row { transition: none; }
+}

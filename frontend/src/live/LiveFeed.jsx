@@ -95,7 +95,10 @@ export default function LiveFeed({
 }) {
   const [severity, setSeverity] = useState('');
   const [source, setSource] = useState('all');
-  const [ip, setIp] = useState('');
+  const [ip, setIp] = useState(() => {
+    try { const value = window.localStorage.getItem('secvanta-live-ip-filter') || ''; window.localStorage.removeItem('secvanta-live-ip-filter'); return value; }
+    catch { return ''; }
+  });
   const [tactic, setTactic] = useState(readTactic);
   const [dense, setDense] = useState(readDensity);
 
