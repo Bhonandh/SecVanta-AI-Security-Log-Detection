@@ -1,0 +1,45 @@
+name: Publish GitHub Pages
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Reject contact addresses outside the feedback module
+        run: |
+          if grep -REnI --include='*.html' --include='*.css' --include='*.js' --include='*.md' --exclude='feedback.js' 'gmail\.com|@[[:alnum:]][[:alnum:].-]*\.[[:alpha:]]{2,}' site README.md docs; then
+            echo 'Contact address literal found outside site/feedback.js.'
+            exit 1
+          fi
+      - name: Set up Pages
+        uses: actions/configure-pages@v5
+      - name: Upload site artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site/
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'">
+  <meta name="description" content="SecVanta explains security log findings with deterministic rules, optional anomaly detection, and optional AI analysis.">
+  <title>SecVanta | Explainable log detection</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="feedback.js"></script>
+  <script type="module" src="main.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <a class="wordmark" href="#top" aria-label="SecVanta home">SV <span>SecVanta</span></a>
+    <nav aria-label="Main navigation">
+      <a href="#detect">Detect</a>
+      <a href="#triage">Triage</a>
+      <a href="#explain">Explain</a>
+      <a href="#live">Live</a>
+      <a href="#run-it-yourself">Run it yourself</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="hero section-wrap" id="top" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <p class="eyebrow">LOCAL SECURITY LOG ANALYSIS</p>
+        <h1 id="hero-title">SecVanta</h1>
+        <p class="hero-tagline">Explainable log detection: rules detect, ML flags unusual behavior, an LLM only explains.</p>
+        <div class="hero-actions">
+          <button class="button button-primary" type="button" data-enter>Enter SecVanta</button>
+          <a class="button button-secondary" href="#run-it-yourself">Run it yourself</a>
+        </div>
+        <div class="ticker">
+          <span class="ticker-label">Sample log lines, illustrative</span>
+          <span class="ticker-line" data-ticker-line aria-hidden="true">2026-12-12T00:00:00Z demo sshd[1000]: Failed password for admin from 192.0.2.42 port 41201 ssh2</span>
+        </div>
+      </div>
+      <div class="hero-aside" aria-hidden="true">
+        <div class="signal-mark"><span></span><span></span><span></span></div>
+        <p>DETECTION<br>WITHOUT<br>THE BLACK BOX</p>
+        <div class="aside-rule"></div>
+        <small>RULES / CONTEXT / REVIEW</small>
+      </div>
+    </section>
+
+    <section class="section-wrap feature-section" id="detect" aria-labelledby="detect-title">
+      <div class="section-heading">
+        <p class="eyebrow">01 / DETECT</p>
+        <h2 id="detect-title">Start with evidence.</h2>
+        <p>Purpose-built parsing and deterministic rules turn supported records into findings with source evidence.</p>
+      </div>
+      <div class="three-column">
+        <article class="feature-block">
+          <span class="feature-index">A</span>
+          <h3>Rule detections</h3>
+          <p>SSH, Apache, and structured-event rules identify known patterns and threshold-based activity. Confirmed <a href="https://attack.mitre.org/" target="_blank" rel="noreferrer">MITRE ATT&amp;CK</a> mappings appear where defined.</p>
+        </article>
+        <article class="feature-block">
+          <span class="feature-index">B</span>
+          <h3>Mixed-source parsing</h3>
+          <p>Mixed analysis routes supported SSH, Apache, JSONL, and CSV records through their matching parsers. Structured DNS examples use reserved `.test` names such as `host.example.test`; ambiguous records are kept unclassified rather than guessed.</p>
+        </article>
+        <article class="feature-block">
+          <span class="feature-index">C</span>
+          <h3>Original evidence</h3>
+          <p>Findings retain their linked event details and original log lines so an analyst can inspect the basis for a detection.</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="section-band" id="triage" aria-labelledby="triage-title">
+      <div class="section-wrap split-layout">
+        <div class="section-heading">
+          <p class="eyebrow">02 / TRIAGE</p>
+          <h2 id="triage-title">Related signals, one incident.</h2>
+          <p>Findings that share entities and occur within the correlation window can be grouped for investigation.</p>
+        </div>
+        <div class="triage-panel">
+          <h3>Risk is calculated by rules</h3>
+          <p class="panel-intro">The score is deterministic, explainable, and separate from AI analysis.</p>
+          <ul class="factor-list">
+            <li><span>Highest severity base</span><span>+</span></li>
+            <li><span>Distinct detection types</span><span>+</span></li>
+            <li><span>Tactic diversity</span><span>+</span></li>
+            <li><span>Multiple source addresses</span><span>+</span></li>
+            <li><span>Rule + ML overlap, when present</span><span>+</span></li>
+          </ul>
+          <p class="cap-note">Combined score is capped at 100.</p>
+          <p class="analyst-sees">Incident view: severity, risk factors, observed entities, timeline, source evidence, notes, and confirmed mappings.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section-wrap feature-section" id="explain" aria-labelledby="explain-title">
+      <div class="section-heading">
+        <p class="eyebrow">03 / EXPLAIN</p>
+        <h2 id="explain-title">Explanations stay in their lane.</h2>
+        <p>An optional language model can summarize an incident and suggest investigation steps. It cannot change the deterministic risk score or confirmed ATT&amp;CK mappings.</p>
+      </div>
+      <div class="explain-grid">
+        <article class="explain-item">
+          <h3>Evidence stays separate</h3>
+          <p>Confirmed mappings come from rules. Any model suggestions are displayed separately and remain unconfirmed.</p>
+        </article>
+        <article class="explain-item">
+          <h3>Untrusted text is handled</h3>
+          <p>Log content is treated as data. Matching evidence is withheld from provider requests, control characters are stripped, and returned fields are validated.</p>
+        </article>
+        <article class="explain-item">
+          <h3>Fallback is labelled</h3>
+          <p>When no provider analysis runs, the result is labelled <strong>Rule-based fallback</strong>.</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="section-band" id="live" aria-labelledby="live-title">
+      <div class="section-wrap split-layout live-layout">
+        <div class="section-heading">
+          <p class="eyebrow">04 / LIVE MONITORING</p>
+          <h2 id="live-title">Follow files as they grow.</h2>
+          <p>The tailer tracks configured files, persists checkpoints, and reports rotation and possible-gap events.</p>
+        </div>
+        <div class="live-steps">
+          <div><span class="step-mark">01</span><p><strong>Continuous tailing</strong><br>Complete newline-terminated records enter the shared detection pipeline.</p></div>
+          <div><span class="step-mark">02</span><p><strong>Rotation awareness</strong><br>Retained renamed files are drained and resumed where possible. Copytruncate is best effort.</p></div>
+          <div><span class="step-mark">03</span><p><strong>Optional ML layer</strong><br>Per-source and per-address baselines warm up before closed time buckets are scored.</p></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section-wrap pipeline-section" aria-labelledby="pipeline-title">
+      <div class="section-heading">
+        <p class="eyebrow">THE PATH THROUGH SECVANTA</p>
+        <h2 id="pipeline-title">A readable pipeline.</h2>
+        <p>Rules remain the source of confirmed detections; optional analysis adds context without taking over scoring.</p>
+      </div>
+      <div class="pipeline-frame">
+        <svg class="pipeline-wide" viewBox="0 0 930 310" role="img" aria-labelledby="pipeline-wide-title pipeline-wide-desc">
+          <title id="pipeline-wide-title">SecVanta analysis pipeline</title>
+          <desc id="pipeline-wide-desc">Collectors feed rules, then optional machine learning, incident correlation, optional language-model analysis, and the dashboard and exports.</desc>
+          <defs><marker id="arrow-wide" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0 0L10 5L0 10Z" class="arrow-head"/></marker></defs>
+          <path class="pipeline-arrow" d="M145 150H165M300 150H320M455 150H475M610 150H630M765 150H785" marker-end="url(#arrow-wide)"/>
+          <g class="pipeline-node"><rect x="10" y="108" width="135" height="84" rx="8"/><text x="77" y="156">Collectors</text></g>
+          <g class="pipeline-node"><rect x="165" y="108" width="135" height="84" rx="8"/><text x="232" y="156">Rules</text></g>
+          <g class="pipeline-node optional-node"><rect x="320" y="108" width="135" height="84" rx="8"/><text x="387" y="148">Optional ML</text><text class="node-note" x="387" y="171">live anomaly layer</text></g>
+          <g class="pipeline-node"><rect x="475" y="108" width="135" height="84" rx="8"/><text x="542" y="156">Correlation</text></g>
+          <g class="pipeline-node optional-node"><rect x="630" y="108" width="135" height="84" rx="8"/><text x="697" y="148">Optional LLM</text><text class="node-note" x="697" y="171">incident analysis</text></g>
+          <g class="pipeline-node"><rect x="785" y="108" width="135" height="84" rx="8"/><text x="852" y="148">Dashboard</text><text class="node-note" x="852" y="171">and exports</text></g>
+          <text class="pipeline-caption" x="465" y="250">Signals stay linked to their source evidence.</text>
+        </svg>
+        <svg class="pipeline-mobile" viewBox="0 0 340 850" role="img" aria-labelledby="pipeline-mobile-title pipeline-mobile-desc">
+          <title id="pipeline-mobile-title">SecVanta analysis pipeline</title>
+          <desc id="pipeline-mobile-desc">Collectors feed rules, then optional machine learning, incident correlation, optional language-model analysis, and the dashboard and exports.</desc>
+          <defs><marker id="arrow-mobile" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0 0L10 5L0 10Z" class="arrow-head"/></marker></defs>
+          <path class="pipeline-arrow" d="M170 95V135M170 225V265M170 355V395M170 485V525M170 615V655" marker-end="url(#arrow-mobile)"/>
+          <g class="pipeline-node"><rect x="35" y="10" width="270" height="85" rx="8"/><text x="170" y="62">Collectors</text></g>
+          <g class="pipeline-node"><rect x="35" y="140" width="270" height="85" rx="8"/><text x="170" y="192">Rules</text></g>
+          <g class="pipeline-node optional-node"><rect x="35" y="270" width="270" height="85" rx="8"/><text x="170" y="306">Optional ML</text><text class="node-note" x="170" y="330">live anomaly layer</text></g>
+          <g class="pipeline-node"><rect x="35" y="400" width="270" height="85" rx="8"/><text x="170" y="452">Correlation</text></g>
+          <g class="pipeline-node optional-node"><rect x="35" y="530" width="270" height="85" rx="8"/><text x="170" y="566">Optional LLM</text><text class="node-note" x="170" y="590">incident analysis</text></g>
+          <g class="pipeline-node"><rect x="35" y="660" width="270" height="85" rx="8"/><text x="170" y="696">Dashboard</text><text class="node-note" x="170" y="720">and exports</text></g>
+        </svg>
+      </div>
+      <p class="pipeline-note">Optional ML findings also enter incident correlation. Language-model analysis is requested after an incident exists.</p>
+    </section>
+
+    <section class="section-band run-section" id="run-it-yourself" aria-labelledby="run-title">
+      <div class="section-wrap run-content">
+        <div class="section-heading">
+          <p class="eyebrow">05 / RUN IT YOURSELF</p>
+          <h2 id="run-title" tabindex="-1">Your logs. Your machine.</h2>
+          <p>Docker and Docker Compose are the requirements. Create the environment file, set a unique password of at least 12 characters, then start the app.</p>
+        </div>
+        <p class="sandbox-notice" data-sandbox-notice hidden>The live sandbox is coming soon. You can run SecVanta yourself in two minutes.</p>
+        <div class="command-row">
+          <div class="command-block">
+            <div class="command-heading"><span>1 / Create environment file</span><button class="copy-button" type="button" data-copy aria-label="Copy environment-file command">Copy</button></div>
+            <pre><code>cp .env.example .env</code></pre>
+          </div>
+          <div class="command-block">
+            <div class="command-heading"><span>2 / Start SecVanta</span><button class="copy-button" type="button" data-copy aria-label="Copy Docker Compose command">Copy</button></div>
+            <pre><code>docker compose up --build</code></pre>
+          </div>
+        </div>
+        <p class="password-note">Before starting, set <code>SECVANTA_PASSWORD</code> in <code>.env</code>. Open <a href="http://127.0.0.1:8000">http://127.0.0.1:8000</a> after the service starts.</p>
+        <p class="copy-status" data-copy-status aria-live="polite"></p>
+      </div>
+    </section>
+
+    <section class="section-wrap limits-section" aria-labelledby="limits-title">
+      <div class="section-heading">
+        <p class="eyebrow">06 / LIMITS</p>
+        <h2 id="limits-title">Useful, with boundaries.</h2>
+      </div>
+      <ul class="limits-list">
+        <li><strong>Synthetic evaluation.</strong> Demonstration results use synthetic data; there is no accuracy claim.</li>
+        <li><strong>Small project.</strong> SecVanta is a local/demo prototype, not a replacement for a production SIEM.</li>
+        <li><strong>Log delivery.</strong> Rotation handling is best effort; use a durable log forwarder when guaranteed delivery is required.</li>
+        <li><strong>Notifications.</strong> Outbound notification delivery retries failures but is best effort, not guaranteed.</li>
+      </ul>
+    </section>
+
+    <section class="section-band feedback-section" id="feedback" aria-labelledby="feedback-title">
+      <div class="section-wrap feedback-layout">
+        <div class="section-heading">
+          <p class="eyebrow">07 / FEEDBACK</p>
+          <h2 id="feedback-title">Have a question or a note?</h2>
+          <p>Feedback and questions are welcome.</p>
+        </div>
+        <div class="feedback-actions" data-feedback-group>
+          <button class="button button-primary" type="button" data-feedback="send">Send feedback</button>
+          <button class="button button-secondary" type="button" data-feedback="copy">Copy email address</button>
+          <span class="feedback-status" data-feedback-status aria-live="polite"></span>
+          <a href="https://github.com/Bhonandh/SecVanta-AI-Security-Log-Detection/issues" target="_blank" rel="noreferrer">Open an issue on GitHub</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="section-wrap footer-inner">
+      <p>Built by Bhonandh Kandru</p>
+      <div><a href="https://github.com/Bhonandh/SecVanta-AI-Security-Log-Detection" target="_blank" rel="noreferrer">GitHub repository</a><a href="https://github.com/Bhonandh/SecVanta-AI-Security-Log-Detection/blob/main/LICENSE" target="_blank" rel="noreferrer">MIT License</a></div>
+    </div>
+  </footer>
+
+  <dialog class="welcome-dialog" data-welcome-dialog aria-labelledby="welcome-title" aria-describedby="welcome-description">
+    <div class="dialog-topline"><span class="eyebrow">BEFORE YOU CONTINUE</span><button type="button" class="dialog-close" data-close-dialog aria-label="Close terms dialog">Close</button></div>
+    <h2 id="welcome-title">Welcome to SecVanta</h2>
+    <div id="welcome-description" class="dialog-copy">
+      <p>SecVanta is an open-source, explainable log-detection tool. Rules detect, an optional ML layer flags unusual behavior, and an optional LLM explains. This page lets you explore it. Please note:</p>
+      <ul>
+        <li>Do not paste real, sensitive or confidential logs. Use the built-in scenarios or sample data.</li>
+        <li>Any sandbox data is temporary and deleted automatically.</li>
+        <li>It is provided as-is, without warranty, for evaluation only. Results are not a security assessment, and evaluation so far is synthetic.</li>
+        <li>This is a work in progress and more features are planned.</li>
+      </ul>
+      <p>Feedback and questions are very welcome.</p>
+    </div>
+    <div class="dialog-feedback" data-feedback-group>
+      <button type="button" data-feedback="send">Send feedback</button>
+      <button type="button" data-feedback="copy">Copy email address</button>
+      <span data-feedback-status aria-live="polite"></span>
+      <a href="https://github.com/Bhonandh/SecVanta-AI-Security-Log-Detection/issues" target="_blank" rel="noreferrer">Open an issue on GitHub</a>
+    </div>
+    <label class="agreement-label"><input type="checkbox" data-agree> <span>I understand and agree</span></label>
+    <button class="button button-primary dialog-enter" type="button" data-accept-enter disabled>Enter SecVanta</button>
+  </dialog>
+</body>
+</html>
