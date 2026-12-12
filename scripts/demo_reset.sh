@@ -43,7 +43,7 @@ password = environment.get("SECVANTA_PASSWORD", "")
 password_ok = isinstance(password, str) and len(password) >= 12
 demo_mode = "yes" if environment.get("SECVANTA_DEMO_MODE") == "1" else "no"
 provider = safe_label(environment.get("SECVANTA_AI_PROVIDER", "gemini"), "invalid")
-gemini_model = safe_label(environment.get("GEMINI_MODEL", "gemini-2.0-flash"), "invalid")
+gemini_model = safe_label(environment.get("GEMINI_MODEL", "gemini-3.6-flash"), "invalid")
 groq_model = safe_label(environment.get("GROQ_MODEL", "llama-3.3-70b-versatile"), "invalid")
 gemini_key = "present" if environment.get("GEMINI_API_KEY") else "absent"
 groq_key = "present" if environment.get("GROQ_API_KEY") else "absent"

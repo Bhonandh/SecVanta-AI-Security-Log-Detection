@@ -1,5 +1,6 @@
 import { EventRateChart, Sparkline } from './charts.jsx';
 import { SEVERITIES, SEVERITY_GLYPHS } from './SeverityBadge.jsx';
+import { alertLabel } from '../alertLabels.js';
 
 const TACTICS = [
   'Reconnaissance', 'Resource Development', 'Initial Access', 'Execution', 'Persistence',
@@ -124,7 +125,7 @@ function AlertPreview({ item, onOpenIncident }) {
   return <button type="button" className="live-preview-row" onClick={() => item.incident && onOpenIncident(item.incident.id)}>
     <span className={`live-severity-icon severity-${severity.toLowerCase()}`} aria-hidden="true">{SEVERITY_GLYPHS[severity]}</span>
     <span className={`live-severity-label severity-${severity.toLowerCase()}`}>{severity}</span>
-    <span className="live-preview-copy"><b>{alert.alert_type?.replaceAll('_', ' ') || 'Detection'}</b><small>{alert.description}</small></span>
+    <span className="live-preview-copy"><b>{alertLabel(alert.alert_type)}</b><small>{alert.description}</small></span>
     <span className="live-preview-ip">{alert.source_ip || '—'}</span>
   </button>;
 }

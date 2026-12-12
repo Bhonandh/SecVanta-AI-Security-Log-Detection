@@ -1,13 +1,7 @@
 """Shared environment configuration for the current Flask app and future API."""
 from dataclasses import dataclass
+import ipaddress
 import os
-
-
-KNOWN_BAD_IPS = frozenset({
-    "45.33.32.156", "91.108.4.0", "141.98.10.0", "185.220.101.0",
-    "5.188.206.0", "193.32.162.0", "80.82.77.0", "23.129.64.0",
-    "162.247.74.0", "199.87.154.0",
-})
 
 
 def get_env(name: str, default: str = "") -> str:
@@ -16,6 +10,18 @@ def get_env(name: str, default: str = "") -> str:
     if new_name in os.environ:
         return os.environ[new_name]
     return os.getenv(f"SENTINEL_{name}", default)
+
+
+def load_ioc_ips():
+    values = get_env("IOC_IPS").split(",")
+    path = get_env("IOC_FILE")
+    if path:
+        with open(path, encoding="utf-8") as source:
+            values.extend(line.split("#", 1)[0].strip() for line in source)
+    return frozenset(str(ipaddress.ip_address(value.strip())) for value in values if value.strip())
+
+
+KNOWN_BAD_IPS = load_ioc_ips()
 
 
 @dataclass(frozen=True)
@@ -91,7 +97,7 @@ def load_settings() -> Settings:
         apache_signature_window=int(get_env("APACHE_SIGNATURE_WINDOW", "5")),
         apache_suspicious_method_threshold=int(get_env("APACHE_SUSPICIOUS_METHOD_THRESHOLD", "1")),
         apache_404_threshold=int(get_env("APACHE_404_THRESHOLD", "10")),
-        apache_request_threshold=int(get_env("APACHE_REQUEST_THRESHOLD", "60")),
+        apache_request_threshold=int(get_env("APACHE_REQUEST_THRESHOLD", "300")),
         apache_error_threshold=int(get_env("APACHE_ERROR_THRESHOLD", "20")),
         apache_activity_window=int(get_env("APACHE_ACTIVITY_WINDOW", "1")),
         structured_detection_window=int(get_env("STRUCTURED_DETECTION_WINDOW", "5")),

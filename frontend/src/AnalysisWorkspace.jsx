@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { logSources } from './logSources.js';
+import { alertLabel } from './alertLabels.js';
 import './analysis.css';
 
 const sources = Object.fromEntries(logSources.map(({ id, label }) => [id, label]));
@@ -145,7 +146,7 @@ export default function AnalysisWorkspace({ apiFetch, openIncident, refresh }) {
     <h3>Detected Security Findings</h3>
     {!sourceFindings.length && <p className="muted">No new findings were generated for this submission.</p>}
     {sourceFindings.map(alert => <details className="analysis-finding" key={alert.id}>
-      <summary><b>{alert.alert_type.replaceAll('_', ' ')}</b><span>{alert.reportSources.join(', ') || 'Source unavailable'} · {alert.severity} · {alert.confidence} confidence · {alert.source_ip}</span></summary>
+      <summary><b>{alertLabel(alert.alert_type)}</b><span>{alert.reportSources.join(', ') || 'Source unavailable'} · {alert.severity} · {alert.confidence} confidence · {alert.source_ip}</span></summary>
       <p>{alert.description}</p>
       <p>Detected: {alert.timestamp} · Event time: {alert.event_timestamp || '—'}</p>
       <p>Users: {alert.affected_users?.join(', ') || '—'} · Hosts: {alert.affected_hosts?.join(', ') || '—'}</p>

@@ -102,6 +102,8 @@ def correlate_alerts(alerts, window_minutes=CORRELATION_MINUTES, notification_ev
                 candidates.append((len(shared), candidate))
         candidates.sort(key=lambda item: (-item[0], item[1]["created_at"]))
 
+        title = ("Multiple accounts accessed from one source" if alert.get("alert_type") == "lateral_movement"
+             else f"{alert.get('alert_type', 'Security').replace('_', ' ').title()} activity")
         is_new = False
         if alert.get("_updated_existing") and alert.get("incident_id"):
             incident = store.get_incident(alert["incident_id"])
@@ -109,7 +111,7 @@ def correlate_alerts(alerts, window_minutes=CORRELATION_MINUTES, notification_ev
             incident = store.get_incident(candidates[0][1]["id"])
         else:
             incident = {
-                "id": _incident_id(alert), "title": f"{alert.get('alert_type', 'Security').replace('_', ' ').title()} activity",
+                "id": _incident_id(alert), "title": title,
                 "status": "New", "created_at": store.now_ts(), "first_seen": timestamp,
                 "last_seen": timestamp, "risk_score": 0,
             }
@@ -117,7 +119,7 @@ def correlate_alerts(alerts, window_minutes=CORRELATION_MINUTES, notification_ev
         previous_severity = incident.get("severity") if incident else None
         if incident is None:
             incident = {
-                "id": _incident_id(alert), "title": f"{alert.get('alert_type', 'Security').replace('_', ' ').title()} activity",
+                "id": _incident_id(alert), "title": title,
                 "status": "New", "created_at": store.now_ts(), "first_seen": timestamp,
                 "last_seen": timestamp, "risk_score": 0,
             }

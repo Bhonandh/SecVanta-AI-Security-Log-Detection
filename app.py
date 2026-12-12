@@ -454,7 +454,7 @@ def _process_analysis(source, source_type, name):
 
 
 def _detect_batch(batch_id, timestamps, new_event_ids=None, rule_alerts=None,
-                  notification_events=None):
+                  notification_events=None, extra_ioc_ips=None):
     correlated = {}
     if notification_events is None:
         notification_events = _notification_events_context.get()
@@ -476,7 +476,8 @@ def _detect_batch(batch_id, timestamps, new_event_ids=None, rule_alerts=None,
         if nearest < 0 or new_times[nearest] < epoch - window_seconds:
             continue
         with store.analysis_window(batch_id, timestamp, new_event_ids):
-            for alert in run_all(strict=True):
+            alerts = run_all(strict=True, extra_ioc_ips=extra_ioc_ips) if extra_ioc_ips else run_all(strict=True)
+            for alert in alerts:
                 if rule_alerts is not None:
                     rule_alerts.append(alert)
                 existing_ids = {item["id"] for item in store.get_incidents(limit=1000)}
@@ -1187,7 +1188,8 @@ def simulate(body: SimulationRequest):
         for log in logs:
             store.link_analysis_event(batch_id, log["id"], True)
         store.finish_analysis_batch(batch_id, len(logs), 0)
-        correlated = _detect_batch(batch_id, {log["timestamp"] for log in logs})
+        demo_ioc_ips = {log["source_ip"] for log in logs if log.get("raw_log", "").startswith("[SIM] C2 beacon")}
+        correlated = _detect_batch(batch_id, {log["timestamp"] for log in logs}, extra_ioc_ips=demo_ioc_ips)
         batch = store.get_analysis_batch(batch_id)
     _enrich_incidents(correlated.values())
     simulated_ips = {log["source_ip"] for log in logs}

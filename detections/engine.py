@@ -1,14 +1,14 @@
 """
-Detection Engine — 8 attack types with proper MITRE ATT&CK mapping.
-All pure Python, no external dependencies.
+Rule-based detections for normalized logs and simulator events.
 """
 import hashlib
+import ipaddress
 import json
 import logging
 import re
 from urllib.parse import unquote_plus
 
-from config import KNOWN_BAD_IPS, settings
+from config import KNOWN_BAD_IPS, get_env, settings
 from detections.structured import structured_matches, structured_event_data
 from detections.prompt_injection import enabled as prompt_injection_enabled, matches_event
 from database.store import (
@@ -166,8 +166,8 @@ def detect_malware_ioc(extra_ips=None):
     for log in logs:
         ip = log["source_ip"]
         if ip in bad and ip not in seen:
-            a = _alert('malware_ioc', 'CRITICAL', ip,
-                f'Known C2/malware IP {ip} in traffic — matches IOC database',
+            a = _alert('malware_ioc', 'HIGH', ip,
+                f'IP {ip} matches a configured indicator list',
                 'T1071', 'Application Layer Protocol', 'Command and Control',
                 evidence=_event_evidence([log]), confidence='HIGH',
                 remediation=['Validate the indicator and traffic context', 'Contain the host if malicious activity is confirmed'])
@@ -224,13 +224,16 @@ def detect_privilege_escalation():
             if a: results.append(a)
     return results
 
-# ── 7. Lateral Movement ───────────────────────────────────────────────────────
+# ── 7. Multi-account SSH activity ────────────────────────────────────────────
 def detect_lateral_movement():
     """Detect one IP successfully logging into many different usernames."""
     results = []
+    trusted = _trusted_sources()
     logs = [log for log in get_logs_since(
         settings.ssh_multi_activity_window, status='success', event_type='ssh_login'
-    ) if log.get('username') not in ('', '-')]
+    ) if log.get('username') not in ('', '-')
+        and not _is_trusted_source(log.get('source_ip'), trusted)
+        and not any(method in log.get('auth_method', '').lower() for method in ('publickey', 'certificate'))]
     # IP → set of unique usernames it logged into
     ip_users = {}
     for log in logs:
@@ -241,9 +244,9 @@ def detect_lateral_movement():
     for ip, users in ip_users.items():
         if len(users) >= settings.ssh_multi_account_threshold:
             matching = [log for log in logs if log['source_ip'] == ip]
-            a = _alert('lateral_movement', 'HIGH', ip,
-                f'Lateral movement detected: {ip} accessed {len(users)} accounts {sorted(users)[:5]} in {settings.ssh_multi_activity_window}min',
-                'T1021', 'Remote Services', 'Lateral Movement',
+            a = _alert('lateral_movement', 'MEDIUM', ip,
+                f'Multiple accounts accessed from one source: {ip} accessed {len(users)} accounts {sorted(users)[:5]} in {settings.ssh_multi_activity_window}min',
+                'T1078', 'Valid Accounts', 'Initial Access',
                 evidence=_event_evidence(matching), affected_users=sorted(users),
                 confidence='MEDIUM', remediation=['Validate each successful session', 'Disable unauthorized accounts', 'Review SSH keys and source-host access'],
                 window=settings.ssh_multi_activity_window)
@@ -359,8 +362,29 @@ def detect_ssh_success_after_failures():
     return results
 
 
+def _trusted_sources():
+    networks = []
+    for value in get_env('TRUSTED_SOURCES').split(','):
+        if value.strip():
+            try:
+                networks.append(ipaddress.ip_network(value.strip(), strict=False))
+            except ValueError:
+                logger.warning('Ignoring invalid trusted source: %s', value.strip())
+    return networks
+
+
+def _is_trusted_source(source, networks):
+    try:
+        address = ipaddress.ip_address(source)
+    except ValueError:
+        return False
+    return any(address in network for network in networks)
+
+
 def detect_ssh_multi_ip_activity():
-    logs = get_logs_since(settings.ssh_multi_activity_window, status='success', event_type='ssh_login')
+    trusted = _trusted_sources()
+    logs = [log for log in get_logs_since(settings.ssh_multi_activity_window, status='success', event_type='ssh_login')
+            if not _is_trusted_source(log.get('source_ip'), trusted)]
     by_user = {}
     for log in logs:
         username = log.get('username', '-')
@@ -444,12 +468,24 @@ def detect_apache_sensitive_path_probing():
     by_ip = {}
     for log in _apache_logs(settings.apache_sensitive_path_window):
         path = unquote_plus(log.get('path', '')).lower()
-        if any(re.search(pattern, path) for pattern in sensitive):
+        status = log.get('status_code') or 0
+        redirect = log.get('redirect_location', '')
+        if not redirect:
+            match = re.search(r'(?:^|[\r\n])location\s*[:=]\s*([^\s"\']+)', log.get('raw_log', ''), re.IGNORECASE)
+            redirect = match.group(1) if match else ''
+        if status not in (401, 403, 404) and not (300 <= status < 400 and re.search(r'login|sign.?in', redirect, re.IGNORECASE)):
+            continue
+        hits = {pattern for pattern in sensitive if re.search(pattern, path)}
+        if hits:
             by_ip.setdefault(log['source_ip'], []).append(log)
     results = []
     for ip, events in by_ip.items():
         paths = sorted({log.get('path', '') for log in events})
-        if len(_unique_event_records(events)) < settings.apache_sensitive_path_threshold:
+        normalized_paths = {unquote_plus(path).lower().split('?', 1)[0].rstrip('/') for path in paths}
+        independent_paths = {path for path in normalized_paths
+                             if not any(other != path and other.startswith(path) for other in normalized_paths)}
+        threshold = max(3, settings.apache_sensitive_path_threshold)
+        if len(independent_paths) < threshold:
             continue
         alert = _alert(
             'apache_sensitive_path_probing', 'HIGH', ip,
@@ -523,7 +559,7 @@ def detect_apache_abnormal_activity():
         errors = [log for log in events if (log.get('status_code') or 0) >= 500]
         if unique_event_count >= settings.apache_request_threshold:
             alert = _alert(
-                'apache_request_burst', 'HIGH', ip,
+                'apache_request_burst', 'MEDIUM', ip,
             f'{unique_event_count} Apache requests from {ip} in {settings.apache_activity_window} minute(s)',
                 'T1498', 'Network Denial of Service', 'Impact',
                 evidence=_event_evidence(events), affected_paths=sorted({log.get('path', '') for log in events}),
@@ -704,7 +740,7 @@ def detect_prompt_injection():
     return results
 
 
-def run_all(*, strict=False):
+def run_all(*, strict=False, extra_ioc_ips=None):
     alerts = []
     for fn in [detect_brute_force, detect_port_scan, detect_malware_ioc,
                detect_sql_injection, detect_xss, detect_privilege_escalation,
@@ -717,7 +753,7 @@ def run_all(*, strict=False):
                detect_apache_abnormal_activity, detect_structured_sources,
                detect_prompt_injection]:
         try:
-            alerts.extend(fn() or [])
+            alerts.extend((fn(extra_ips=extra_ioc_ips) if fn is detect_malware_ioc else fn()) or [])
         except Exception as exc:
             logger.error("Detection function %s failed (%s)", fn.__name__, type(exc).__name__)
             if strict:

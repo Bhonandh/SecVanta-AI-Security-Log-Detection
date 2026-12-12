@@ -13,7 +13,7 @@ Docker Compose explicitly passes a selected set of variables into the container.
 | `SECVANTA_PASSWORD` (`SENTINEL_PASSWORD`) | Unset | Required for protected routes; production passwords must be at least 12 characters. Without it, protected endpoints return 503. |
 | `SECVANTA_HOST` (`SENTINEL_HOST`) | `127.0.0.1` | Listener host when running `python app.py` directly. |
 | `SECVANTA_PORT` (`SENTINEL_PORT`) | `8000` | Listener port when running `python app.py` directly. |
-| `SECVANTA_BIND_ADDRESS` (`SENTINEL_BIND_ADDRESS`) | `0.0.0.0` in Compose | Host interface to which Compose publishes port 8000. |
+| `SECVANTA_BIND_ADDRESS` (`SENTINEL_BIND_ADDRESS`) | `127.0.0.1` in Compose | Host interface to which Compose publishes port 8000. |
 | `SECVANTA_DEBUG` (`SENTINEL_DEBUG`) | `false` | Enables the development debug setting when set to `1`, `true`, or `yes`. |
 | `SECRET_KEY` | Random per process | Optional application secret; this setting has no `SECVANTA_` or `SENTINEL_` alias. |
 | `SECVANTA_DATA_FILE` (`SENTINEL_DATA_FILE`) | `data.json` beside `config.py` | Legacy JSON data-file path. |
@@ -23,7 +23,7 @@ Docker Compose explicitly passes a selected set of variables into the container.
 | `SECVANTA_TRUSTED_PROXY` (`SENTINEL_TRUSTED_PROXY`) | `false` | Trust `X-Forwarded-Proto` for origin validation. Enable only behind a trusted proxy that overwrites the header. |
 | `SECVANTA_LOG_TIMEZONE` (`SENTINEL_LOG_TIMEZONE`) | `UTC` | IANA timezone used for timezone-naive syslog timestamps. |
 
-HTTP Basic credentials are not encrypted by HTTP itself. Use a trusted local network or TLS termination. The public `/api/health` endpoint does not require credentials. Original records, findings, incidents, and checkpoints can contain sensitive data; restrict access to the database, logs, and exports. Optional AI and intelligence providers receive relevant investigation data when used. Review their data policies before configuring keys. Do not commit `.env` or credentials.
+HTTP Basic credentials are not encrypted by HTTP itself. For exposure beyond localhost, set `SECVANTA_BIND_ADDRESS=0.0.0.0` and use a TLS reverse proxy, restricting direct access to port 8000. The public `/api/health` endpoint does not require credentials. Original records, findings, incidents, and checkpoints can contain sensitive data; restrict access to the database, logs, and exports. Optional AI and intelligence providers receive relevant investigation data when used. Review their data policies before configuring keys. Do not commit `.env` or credentials.
 
 ## Request and retention limits
 
@@ -52,11 +52,12 @@ All threshold and window settings below support the corresponding `SENTINEL_*` a
 | `SECVANTA_SSH_SUCCESS_FAILURE_THRESHOLD` / `SECVANTA_SSH_SUCCESS_FAILURE_WINDOW` | `5` / `10` | Failure threshold and correlation window for successful logins after failures. |
 | `SECVANTA_SSH_MULTI_ACCOUNT_THRESHOLD` / `SECVANTA_SSH_MULTI_IP_THRESHOLD` | `3` / `3` | Distinct-account and distinct-IP activity thresholds. |
 | `SECVANTA_SSH_MULTI_ACTIVITY_WINDOW` | `10` | Window for multi-account and multi-IP activity. |
-| `SECVANTA_APACHE_SENSITIVE_PATH_THRESHOLD` / `SECVANTA_APACHE_SENSITIVE_PATH_WINDOW` | `3` / `2` | Sensitive-path threshold and window. |
+| `SECVANTA_TRUSTED_SOURCES` | Empty | Comma-separated IPs/CIDRs excluded from SSH multi-account and multi-IP activity. |
+| `SECVANTA_APACHE_SENSITIVE_PATH_THRESHOLD` / `SECVANTA_APACHE_SENSITIVE_PATH_WINDOW` | `3` / `2` | Distinct sensitive paths without prefix relationships (minimum 3) and window; only 401, 403, 404, or redirects to a known login destination count. Standard Apache access logs do not include redirect destinations. |
 | `SECVANTA_APACHE_SIGNATURE_WINDOW` | `5` | Window for web attack signature correlation. |
 | `SECVANTA_APACHE_SUSPICIOUS_METHOD_THRESHOLD` | `1` | Suspicious-method threshold. |
 | `SECVANTA_APACHE_404_THRESHOLD` | `10` | 404 response threshold. |
-| `SECVANTA_APACHE_REQUEST_THRESHOLD` / `SECVANTA_APACHE_ERROR_THRESHOLD` | `60` / `20` | Request-burst and server-error thresholds. |
+| `SECVANTA_APACHE_REQUEST_THRESHOLD` / `SECVANTA_APACHE_ERROR_THRESHOLD` | `300` / `20` | Request-burst and server-error thresholds per source IP per activity window (one minute by default). |
 | `SECVANTA_APACHE_ACTIVITY_WINDOW` | `1` | Request and error activity window. |
 | `SECVANTA_STRUCTURED_DETECTION_WINDOW` | `5` | Window for structured event correlation. |
 | `SECVANTA_DNS_QUERY_THRESHOLD` | `25` | Distinct DNS query threshold. |
@@ -71,7 +72,9 @@ All threshold and window settings below support the corresponding `SENTINEL_*` a
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `SECVANTA_AI_PROVIDER` | `gemini` | Selects `gemini` or `groq` for optional analysis. |
-| `GEMINI_API_KEY` / `GEMINI_MODEL` | Unset / `gemini-2.0-flash` | Gemini credentials and model. |
+| `GEMINI_API_KEY` / `GEMINI_MODEL` | Unset / `gemini-3.6-flash` | Gemini credentials and model override. |
+| `SECVANTA_IOC_IPS` | Empty | Comma-separated indicator IPs; the default indicator list is empty. |
+| `SECVANTA_IOC_FILE` | Unset | File containing one indicator IP per line; `#` starts a comment. Combined with `SECVANTA_IOC_IPS`. In Compose, use a path accessible inside the container, such as a file mounted under `/app/data`. |
 | `GROQ_API_KEY` / `GROQ_MODEL` | Unset / `llama-3.3-70b-versatile` | Groq credentials and model. |
 | `VIRUSTOTAL_API_KEY` | Unset | Enables optional VirusTotal IP lookups. |
 | `ABUSEIPDB_API_KEY` | Unset | Enables optional AbuseIPDB IP lookups. |

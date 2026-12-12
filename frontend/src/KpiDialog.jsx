@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { logSources } from './logSources.js';
+import { alertLabel } from './alertLabels.js';
 import './kpi.css';
 
 const TITLES = {
@@ -38,7 +39,7 @@ function RecordDetails({ record, kind, apiFetch }) {
     : kind === 'incidents' ? [...(record.entities?.users || []), ...(record.entities?.hosts || []), ...(record.entities?.paths || [])]
       : [...(record.affected_users || []), ...(record.affected_hosts || []),
         ...(record.affected_domains || []), ...(record.affected_paths || [])];
-  const name = kind === 'events' ? record.event_type : kind === 'incidents' ? record.title : record.alert_type;
+  const name = kind === 'events' ? record.event_type : kind === 'incidents' ? record.title : alertLabel(record.alert_type);
   const timestamp = kind === 'incidents' ? record.last_seen : record.timestamp;
   const preview = kind === 'events' ? record.raw_log
     : kind === 'incidents' ? record.summary : record.evidence?.[0]?.raw_log;

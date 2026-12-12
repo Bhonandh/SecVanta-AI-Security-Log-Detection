@@ -2,6 +2,7 @@ import { useState } from 'react';
 import SeverityBadge, { normalizeSeverity } from './SeverityBadge.jsx';
 import LiveSkeleton from './LiveSkeleton.jsx';
 import AnomalyFeatures from './AnomalyFeatures.jsx';
+import { alertLabel } from '../alertLabels.js';
 
 function readDensity() {
   try {
@@ -58,12 +59,12 @@ function FeedRow({ item, dense, isNew, onOpenIncident }) {
       <span className={`live-source-chip${ml ? ' ml' : ''}`}>{ml ? 'ML anomaly' : 'Rule'}</span>
       {incident
         ? <button type="button" className="live-feed-open" onClick={() => onOpenIncident(incident.id)}>
-          <b>{alert.alert_type?.replaceAll('_', ' ') || 'Detection'}</b>
+          <b>{alertLabel(alert.alert_type)}</b>
           {alert.alert_type === 'ai_prompt_injection' && <span className="live-source-chip">Targets AI tooling</span>}
           <span>{alert.description || 'No description available.'}</span>
         </button>
         : <div className="live-feed-message">
-          <b>{alert.alert_type?.replaceAll('_', ' ') || 'Detection'}</b>
+          <b>{alertLabel(alert.alert_type)}</b>
           {alert.alert_type === 'ai_prompt_injection' && <span className="live-source-chip">Targets AI tooling</span>}
           <span>{alert.description || 'No description available.'}</span>
         </div>}

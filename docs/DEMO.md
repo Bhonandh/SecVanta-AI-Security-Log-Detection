@@ -5,6 +5,11 @@ The evaluation table below is measured output from `python tools/evaluate_demo.p
 it is not a real-world accuracy measurement. Provider-backed analysis requires
 an API key and sends selected incident evidence to that provider.
 
+The port scan, SQL injection and XSS on `web_request`, privilege escalation,
+and data exfiltration detectors are demo-event rules. They operate on synthetic
+event types; parsed Apache SQL injection and XSS use separate rules. The
+simulation supplies its indicator IP only to the simulation detection batch.
+
 ## Preflight and clean reset
 
 1. Copy `.env.example` to `.env` if needed. Set a unique `SECVANTA_PASSWORD`
